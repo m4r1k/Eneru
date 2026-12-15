@@ -14,6 +14,7 @@ These apply to every task in this repo, ahead of any section-specific guidance b
 4. **Define success criteria. Loop until verified.**
 5. **Touch only what you must. Clean up only your own mess.**
 6. **Explain like I'm five (ELI5).** When you justify a non-obvious fix, debug a tricky bug, or write an AGENTS.md / changelog / commit-body section, lead with a concrete metaphor or analogy (kitchen, plumbing, traffic, whatever fits) before the jargon. The audience for these notes is future-you at 3 a.m. during an incident — not a reviewer looking for sophistication. Jargon comes second, after the picture is in their head.
+7. **Reply directly inside AI reviewer threads (Pullfrog and CodeRabbit).** Whenever Pullfrog or CodeRabbit posts a review comment or opens a thread on a PR, reply directly inside that thread with what changed (citing the commit SHA) or why a finding was declined/deferred — never push fixes or dismiss comments silently. This applies to every harness and model working on Eneru.
 
 ## Development Setup
 
@@ -165,7 +166,7 @@ Three layers of AI review, all **manually invoked** so failing CI and intermedia
 1. **Pre-push:** spawn the `agent-skills:code-reviewer` skill as a SUBAGENT via the `Agent` tool (fresh context = independent opinion — a same-session review defends its own choices; findings come back P0-P3, triage before pushing). Record the reviewer's exact model identifier and reasoning level in the review audit trail when the runtime exposes them; never guess missing metadata.
 2. **After build/test CI is green** (all required checks except `coderabbit-gate`; never before), post in PR comments:
    `@coderabbitai full review` and `@pullfrog review`
-3. Triage findings and push fixes (build/test CI re-runs). Because `coderabbit-gate` tracks the PR head SHA, **every** push that moves `HEAD` resets `coderabbit-gate` to `pending` — clear it by posting `@coderabbitai review` (or `@coderabbitai full review`) on the new head, or by applying the `skip-ai-review` label for trivial follow-up nits. Re-trigger `@pullfrog review` only if substantive new code was added. Merge when both GitHub-side reviewers + branch protection (`coderabbit-gate` included) are satisfied.
+3. Triage findings, **reply directly inside each Pullfrog and CodeRabbit thread** (see Primary Directive #7), and push fixes (build/test CI re-runs). Because `coderabbit-gate` tracks the PR head SHA, **every** push that moves `HEAD` resets `coderabbit-gate` to `pending` — clear it by posting `@coderabbitai review` (or `@coderabbitai full review`) on the new head, or by applying the `skip-ai-review` label for trivial follow-up nits. Re-trigger `@pullfrog review` only if substantive new code was added. Merge when both GitHub-side reviewers + branch protection (`coderabbit-gate` included) are satisfied.
 
 **Skip all three for trivial PRs** (docs-only, version bumps + changelog promotion, typo fixes, minor `dependabot[bot]` bumps) — apply the **`skip-ai-review`** label on the PR so `coderabbit-gate` passes without burning quota; the CI gates are sufficient.
 
