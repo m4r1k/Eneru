@@ -1961,9 +1961,14 @@ class TestNotificationWorkerDefensiveCoverage:
         assert worker.send("buffered", "info", "general") is None
 
         store = MagicMock()
-        store.enqueue_notification.return_value = 1
+        store.enqueue_notification.side_effect = [1, 2]
         worker.register_store(store)
-        assert worker.send("direct", "info", "general") == 1
+        assert worker.send("direct", "info", "general") == 2
+        enqueued_bodies = [
+            (call.args[0] if call.args else call.kwargs["body"])
+            for call in store.enqueue_notification.call_args_list
+        ]
+        assert enqueued_bodies == ["buffered", "direct"]
         store.cap_pending_notifications.assert_not_called()
 
     @pytest.mark.unit
@@ -1974,14 +1979,15 @@ class TestNotificationWorkerDefensiveCoverage:
         store = MagicMock()
         store.mark_notification_sent.return_value = False
 
+        # StatsStore.read_notification returns (body, notify_type, status).
         # Row already moved to 'cancelled' -> dropped from uncommitted claims.
-        store.read_notification.return_value = (1, "body", "cancelled", 0)
+        store.read_notification.return_value = ("body", "info", "cancelled")
         worker._delivered_uncommitted[("/db", 1)] = (store, 1)
         worker._finalize_delivered_claims()
         assert ("/db", 1) not in worker._delivered_uncommitted
 
         # Row still 'delivering' -> retained for a later retry.
-        store.read_notification.return_value = (2, "body", "delivering", 1)
+        store.read_notification.return_value = ("body", "info", "delivering")
         worker._delivered_uncommitted[("/db", 2)] = (store, 2)
         worker._finalize_delivered_claims()
         assert ("/db", 2) in worker._delivered_uncommitted

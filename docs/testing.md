@@ -241,7 +241,10 @@ Self-test and notification regressions are split by responsibility:
 - `tests/test_multi_ups.py` covers coordinator-level lifecycle suppression,
   breakthrough alert survival across restart sweeps, and per-UPS `DAEMON_STOP`
   audit rows.
-- `tests/test_notifications.py` covers durable queueing, replay, and retries.
+- `tests/test_notifications.py` covers durable queueing, replay, retries, and
+  defensive `NotificationWorker` edge cases (warning logger/print fallback,
+  reload handoff forwarding, disabled `max_pending`, uncommitted claim cleanup,
+  mid-drain buffer clearing, and title-less Apprise sends).
 
 ## End-to-end tests
 
