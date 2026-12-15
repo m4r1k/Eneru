@@ -188,6 +188,20 @@ jobs:
                   print(f"PR #{num}: build/test CI not yet all green on {head_sha[:7]}.")
                   return
 
+              # Re-read the live PR right before labeling so a push that landed
+              # while checking CI cannot inherit `ci-green` onto an untested head.
+              fresh = gh_request("GET", f"/repos/{REPO}/pulls/{num}")
+              fresh_labels = {lbl.get("name") for lbl in fresh.get("labels", [])}
+              if (
+                  fresh.get("state") != "open"
+                  or fresh.get("draft")
+                  or (fresh.get("head") or {}).get("sha") != head_sha
+                  or SKIP_LABEL in fresh_labels
+                  or TRIGGER_LABEL in fresh_labels
+              ):
+                  print(f"PR #{num}: state/head/labels changed before labeling; skipping.")
+                  return
+
               gh_request(
                   "POST",
                   f"/repos/{REPO}/issues/{num}/labels",

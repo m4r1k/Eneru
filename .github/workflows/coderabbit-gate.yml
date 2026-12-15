@@ -294,17 +294,28 @@ jobs:
                       and author not in IGNORED_AUTHORS
                   )
                   if eligible and not has_trigger:
-                      add_label(num, TRIGGER_LABEL)
-                      print(f"PR #{num}: added {TRIGGER_LABEL} on {head_sha[:7]}.")
+                      # Re-read live PR before adding ci-green so a concurrent push
+                      # cannot carry ci-green onto an untested head commit.
+                      fresh = gh_request("GET", f"/repos/{REPO}/pulls/{num}")
+                      fresh_labels = {lbl.get("name") for lbl in fresh.get("labels", [])}
+                      if (
+                          fresh.get("state") == "open"
+                          and not fresh.get("draft")
+                          and (fresh.get("head") or {}).get("sha") == head_sha
+                          and SKIP_LABEL not in fresh_labels
+                          and TRIGGER_LABEL not in fresh_labels
+                      ):
+                          add_label(num, TRIGGER_LABEL)
+                          print(f"PR #{num}: added {TRIGGER_LABEL} on {head_sha[:7]}.")
                   elif not eligible and has_trigger:
                       remove_label(num, TRIGGER_LABEL)
                       print(f"PR #{num}: removed {TRIGGER_LABEL} on {head_sha[:7]}.")
 
 
-          def evaluate_and_post(head_sha: str, prs: list, allow_wait: bool) -> None:
+          def evaluate_and_post(head_sha: str, prs: list, allow_wait: bool) -> list:
               if not SHA_RE.match(head_sha):
                   print(f"Skipping invalid SHA: {head_sha!r}", file=sys.stderr)
-                  return
+                  return []
 
               check_runs = list_check_runs(head_sha)
               all_skipped = all(
@@ -312,7 +323,6 @@ jobs:
                   for pr in prs
               )
               run = latest_coderabbit_run_settled(head_sha, allow_wait, check_runs)
-              sync_trigger_labels(head_sha, prs, run, check_runs)
 
               target_url = (
                   (run or {}).get("html_url")
@@ -351,23 +361,37 @@ jobs:
                   print(
                       f"Unchanged {STATUS_CONTEXT}={state} on {head_sha} ({pr_nums}); skipping POST."
                   )
-                  return
+              else:
+                  payload = {
+                      "state": state,
+                      "context": STATUS_CONTEXT,
+                      "description": description,
+                      "target_url": target_url,
+                  }
+                  gh_request("POST", f"/repos/{REPO}/statuses/{head_sha}", payload)
+                  print(f"Posted {STATUS_CONTEXT}={state} on {head_sha} ({pr_nums}): {description}")
 
-              payload = {
-                  "state": state,
-                  "context": STATUS_CONTEXT,
-                  "description": description,
-                  "target_url": target_url,
-              }
-              gh_request("POST", f"/repos/{REPO}/statuses/{head_sha}", payload)
-              print(f"Posted {STATUS_CONTEXT}={state} on {head_sha} ({pr_nums}): {description}")
+              # Perform label hygiene AFTER posting the required status so a
+              # label API error can never leave `coderabbit-gate` stale.
+              label_errors = []
+              try:
+                  sync_trigger_labels(head_sha, prs, run, check_runs)
+              except Exception as exc:
+                  label_errors.append((head_sha, pr_nums, exc))
+                  print(
+                      f"::error::Failed to sync {TRIGGER_LABEL} labels on {head_sha} ({pr_nums}): {exc}",
+                      file=sys.stderr,
+                  )
+              return label_errors
 
 
           targets, settle_sha = resolve_targets()
           failures = []
           for sha, target_prs in targets:
               try:
-                  evaluate_and_post(sha, target_prs, allow_wait=(sha == settle_sha))
+                  failures.extend(
+                      evaluate_and_post(sha, target_prs, allow_wait=(sha == settle_sha))
+                  )
               except Exception as exc:
                   pr_nums = ", ".join(f"#{pr['number']}" for pr in target_prs)
                   failures.append((sha, pr_nums, exc))
