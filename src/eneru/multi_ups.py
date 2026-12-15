@@ -1513,8 +1513,10 @@ class MultiUPSCoordinator:
         # timer fires ~15 s after our exit; if a new coordinator's
         # `_cancel_prev_pending_lifecycle_rows` cancels the row first,
         # the timer is a no-op and the user sees a single Restarted.
+        stop_notification_dispatched = False
         if not skip_stop_notification:
             if notif_id is not None and first_store is not None:
+                stop_notification_dispatched = True
                 schedule_deferred_stop_or_eager_send(
                     notification_id=notif_id,
                     db_path=first_store.db_path,
@@ -1529,6 +1531,7 @@ class MultiUPSCoordinator:
                 # registered means worker.send() returned None and the
                 # row never landed in SQLite. Ship eagerly via Apprise
                 # so the lifecycle stop isn't silently lost.
+                stop_notification_dispatched = True
                 try:
                     worker._send_via_apprise_bounded(
                         body, notify_type,
@@ -1537,10 +1540,11 @@ class MultiUPSCoordinator:
                     pass
 
         # Mirror DAEMON_STOP into each per-UPS events table (symmetric with
-        # single-UPS _cleanup_and_exit and matching the notification_sent=0
-        # audit contract when DAEMON_STOP is muted), then close each StatsStore
-        # after notification drain/scheduling so a stuck monitor thread cannot
-        # leave SQLite handles open at coordinator exit.
+        # single-UPS _cleanup_and_exit; notification_sent=1 only when a stop
+        # notification was actually handed off to deferred or eager delivery),
+        # then close each StatsStore after notification drain/scheduling so a
+        # stuck monitor thread cannot leave SQLite handles open at coordinator
+        # exit.
         for monitor in self._monitors:
             try:
                 store = getattr(monitor, "_stats_store", None)
@@ -1548,13 +1552,13 @@ class MultiUPSCoordinator:
                     detail = (
                         f"Eneru v{__version__} stopped by signal (SIGTERM/SIGINT)"
                     )
-                    if stop_suppressed:
+                    if stop_notification_dispatched:
+                        store.log_event(EVENT_TYPE_DAEMON_STOP, detail)
+                    else:
                         store.log_event(
                             EVENT_TYPE_DAEMON_STOP, detail,
                             notification_sent=False,
                         )
-                    else:
-                        store.log_event(EVENT_TYPE_DAEMON_STOP, detail)
                 stop_stats = getattr(monitor, "_stop_stats", None)
                 if callable(stop_stats):
                     stop_stats()

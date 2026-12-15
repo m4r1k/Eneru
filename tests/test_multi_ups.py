@@ -4246,15 +4246,19 @@ class TestCoordinatorLifecycleSuppression:
             store.close()
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("suppress,expected_sent", [
-        (["DAEMON_LIFECYCLE"], 0),
-        ([], 1),
+    @pytest.mark.parametrize("case,suppress,has_worker,upgrade,expected_sent", [
+        ("muted_with_worker", ["DAEMON_LIFECYCLE"], True, False, 0),
+        ("no_worker_disabled", [], False, False, 0),
+        ("upgrade_with_worker", [], True, True, 0),
+        ("dispatched_with_worker", [], True, False, 1),
     ])
     def test_handle_signal_logs_daemon_stop_event_in_per_monitor_stores(
-        self, tmp_path, suppress, expected_sent,
+        self, tmp_path, case, suppress, has_worker, upgrade, expected_sent,
     ):
         """Pullfrog review: multi-UPS graceful stop mirrors DAEMON_STOP into
-        each monitor's SQLite events table with accurate notification_sent."""
+        each monitor's SQLite events table with notification_sent=1 only when
+        stop delivery was actually handed off."""
+        from eneru.lifecycle import UPGRADE_MARKER_NAME
         from eneru.stats import StatsStore
 
         coord = self._make_coord(tmp_path, suppress)
@@ -4266,11 +4270,30 @@ class TestCoordinatorLifecycleSuppression:
         mon._stats_store = store
         mon._stop_stats = store.close
         coord._monitors = [mon]
-        coord._notification_worker = None
 
-        with pytest.raises(SystemExit) as exc:
-            coord._handle_signal(signal.SIGTERM, None)
-        assert exc.value.code == 0
+        if upgrade:
+            (tmp_path / UPGRADE_MARKER_NAME).write_text(
+                '{"old_version": "6.2.3", "new_version": "6.2.4"}'
+            )
+
+        if has_worker:
+            worker = MagicMock()
+            worker._stores_lock = threading.Lock()
+            worker._stores = [store]
+            worker.send.return_value = 99
+            coord._notification_worker = worker
+        else:
+            coord._notification_worker = None
+
+        with patch("eneru.multi_ups.schedule_deferred_stop_or_eager_send") as sched:
+            with pytest.raises(SystemExit) as exc:
+                coord._handle_signal(signal.SIGTERM, None)
+            assert exc.value.code == 0
+
+        if expected_sent:
+            sched.assert_called_once()
+        else:
+            sched.assert_not_called()
 
         store.open()
         try:
@@ -4278,6 +4301,6 @@ class TestCoordinatorLifecycleSuppression:
                 "SELECT event_type, notification_sent FROM events "
                 "WHERE event_type='DAEMON_STOP'"
             ).fetchone()
-            assert ev == ("DAEMON_STOP", expected_sent)
+            assert ev == ("DAEMON_STOP", expected_sent), case
         finally:
             store.close()

@@ -228,9 +228,18 @@ Dashboard regression tests are split by responsibility:
 Self-test and notification regressions are split by responsibility:
 
 - `tests/test_self_test.py` covers result normalization and persisted tickets.
+- `tests/test_lifecycle.py` covers startup classification, shutdown coalescing,
+  the rolling 24 h `DAEMON_RECOVERED` suppression ledger, and `lifecycle` vs
+  `lifecycle_alert` queue category selection.
 - `tests/test_monitor_core.py` and `tests/test_monitor_periodic.py` cover power
   attribution, delayed triggers, scheduling, snapshot-consistent result polling,
-  and passive device observations.
+  passive device observations, lifecycle notification suppression (including
+  no-coalesce preservation on muted recoveries and upgrades, 5-in-24h
+  breakthrough warnings surviving subsequent restart sweeps, and unsuppressible
+  crash/fatal alerts).
+- `tests/test_multi_ups.py` covers coordinator-level lifecycle suppression,
+  breakthrough alert survival across restart sweeps, and per-UPS `DAEMON_STOP`
+  audit rows.
 - `tests/test_notifications.py` covers durable queueing, replay, and retries.
 
 ## End-to-end tests
@@ -351,7 +360,7 @@ The numbered E2E tests are defined in `tests/e2e/groups/*.sh`. There are 76 numb
 | 72 | CLI | A root-only (0750) binary behind sudo passes `config check` (presence decided by `sudo -n -l`, like FreeBSD's root:operator `/sbin/shutdown`) and really runs; a missing one is reported missing; `cmd &` that keeps its output gets the background warning, not "only its first command runs under sudo" (issue #128) |
 | 73 | CLI | A fake RouterOS login shell with no POSIX shell behind it: `posix_shell: auto` detects it, `config check` reports it instead of failing its script, and a real remote shutdown (auto and explicit `posix_shell: false`) delivers the RouterOS scheduler command byte-for-byte, with no `export PATH` wrapper; the per-server `probe_command` is used, and a typo'd one fails its `probe_expect` (issue #128) |
 | 74 | UPS Single | A UPS whose charge falls ~40%/min while battery voltage (12.2 V) and runtime (1200s) hold: trusted, the warning-only `BATTERY_CHARGE_ANOMALY` event lands before the depletion trigger still shuts down; with `trust_battery_charge: false` a faster drain runs past the 60s grace and below the 20% threshold with no shutdown and no warning, and `eneru validate` rejects `false` without `extended_time` |
-| 75 | Stats | `notifications.suppress: [DAEMON_LIFECYCLE]` mutes `DAEMON_START`, `DAEMON_STOP`, `DAEMON_RESTARTED`, and `DAEMON_RECOVERED` while keeping `notification_sent=0` event rows, shutdown markers, and outage-closing `POWER_RESTORED` intact; suppressed `DAEMON_RECOVERED` preserves pending `shutdown` rows without coalescing; the 5th recovery within 24 h breaks through as a `warning` and resets the window; `DAEMON_AFTER_CRASH` still notifies (issue #147) |
+| 75 | Stats | `notifications.suppress: [DAEMON_LIFECYCLE]` mutes `DAEMON_START`, `DAEMON_STOP`, `DAEMON_RESTARTED`, and `DAEMON_RECOVERED` while keeping `notification_sent=0` event rows, shutdown markers, and outage-closing `POWER_RESTORED` intact; suppressed `DAEMON_RECOVERED` preserves pending `shutdown` rows without coalescing; the 5th recovery within 24 h breaks through as a `warning` under `lifecycle_alert`, resets the window, and survives a subsequent restart without being superseded; `DAEMON_AFTER_CRASH` still notifies (issue #147) |
 | E1 | CLI | Bash, zsh, and fish shell completion output is syntactically usable |
 
 Every commit on the protected workflow has to prove the daemon works against real services. That means real NUT sockets, Dockerized SSH targets, a live SQLite database, rendered TUI output, validated production-shaped configs, and a full shutdown orchestration run. None of it depends on local developer state.
