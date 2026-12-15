@@ -5,24 +5,27 @@
 # a completed check run with conclusion "skipped" on every push, and GitHub
 # treats "skipped" as PASSING for required status checks.
 #
-# This workflow posts a `coderabbit-gate` commit status on the PR head SHA that
-# stays `pending` (blocking merge) until either:
+# This workflow posts a `coderabbit-gate` commit status on every open PR's head
+# SHA that stays `pending` (blocking merge) until either:
 #   1. CodeRabbit completes a real review (`conclusion == "success"`), or
 #   2. A maintainer applies the `skip-ai-review` label (e.g. minor Dependabot
 #      bumps, docs-only edits, or release-cut commits).
 #
-# Trusted-default-branch triggers only:
-# - `pull_request_target` seeds/refreshes the gate on PR open, push, label, and
-#   close events (including shared-head cleanup when a PR closes or moves).
+# Triggers & reconciliation design:
+# Every run reconciles ALL open PR head SHAs inside a single serialized
+# job-level concurrency group (`coderabbit-gate`). Because GitHub replaces a
+# queued run when a third event arrives, reconciling all open PRs in every
+# surviving run guarantees a replaced job for PR A can never leave a revoked
+# waiver or shared head stale — and unchanged SHAs skip POST to stay well
+# below GitHub's 1,000-status-per-SHA limit.
+# - `pull_request_target` refreshes on PR open, push, label, and close events.
 # - `issue_comment` (filtered to `coderabbitai[bot]`) is the primary fast path
 #   after a manual CodeRabbit review, since GitHub suppresses `check_run`
 #   workflow triggers on SHAs that have Actions check suites.
 # - `check_run` is kept as an additional fast path when not suppressed.
-# - `schedule` independently reconciles open PRs every 15 minutes in case a
-#   comment or completion event was missed (idempotent: skips POST when the
-#   current status already matches).
-# - `workflow_dispatch` provides a manual backfill/re-evaluation escape hatch
-#   (runs on whichever ref the operator selects; always dispatch from `main`).
+# - `schedule` reconciles every 15 minutes in case a webhook was missed.
+# - `workflow_dispatch` provides a manual backfill escape hatch (runs on
+#   whichever ref the operator selects; always dispatch from `main`).
 #
 # Security: every automatic trigger loads this workflow exclusively from the
 # default branch (`main`), never from a PR branch/merge commit, and no trigger
@@ -66,8 +69,8 @@ jobs:
        github.event.check_run.name == 'CodeRabbit' &&
        github.event.check_run.app.slug == 'coderabbitai')
     # Single job-level concurrency group: skipped events never enter the group,
-    # and scheduled reconciliation serializes with per-PR label/review events so
-    # an in-flight cron run cannot overwrite a freshly revoked waiver.
+    # and every surviving run reconciles all open PRs so a replaced pending job
+    # for PR A is still reconciled by the replacing run for PR B.
     concurrency:
       group: coderabbit-gate
       cancel-in-progress: false
@@ -78,8 +81,6 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action || '' }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
-          BEFORE_SHA: ${{ github.event.before || '' }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number || '' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -97,8 +98,6 @@ jobs:
           REPO = os.environ["GITHUB_REPOSITORY"]
           EVENT_NAME = os.environ["EVENT_NAME"]
           EVENT_ACTION = os.environ.get("EVENT_ACTION", "").strip()
-          HEAD_SHA = os.environ.get("HEAD_SHA", "").strip()
-          BEFORE_SHA = os.environ.get("BEFORE_SHA", "").strip()
           PR_NUMBER = os.environ.get("PR_NUMBER", "").strip()
           RUN_URL = os.environ["RUN_URL"]
           SKIP_LABEL = "skip-ai-review"
@@ -136,10 +135,10 @@ jobs:
               return prs
 
 
-          def resolve_targets() -> list:
-              # Always evaluate ALL open PRs sharing a head SHA so every trigger
-              # applies the same shared-head policy (a waiver on one PR cannot
-              # satisfy another PR pointing at the same commit).
+          def resolve_targets():
+              # Reconcile all open PRs grouped by head SHA so every surviving
+              # serialized run heals any replaced pending job and applies one
+              # consistent shared-head policy.
               open_prs = list_open_prs()
               by_sha = defaultdict(list)
               by_num = {}
@@ -149,75 +148,24 @@ jobs:
                       by_sha[sha].append(pr)
                   by_num[str(pr.get("number", ""))] = pr
 
-              if EVENT_NAME == "schedule":
-                  return list(by_sha.items())
-
-              if EVENT_NAME == "workflow_dispatch":
-                  if PR_NUMBER:
-                      if not PR_NUMBER.isdigit():
-                          print(f"Invalid pr_number: {PR_NUMBER!r}", file=sys.stderr)
-                          sys.exit(1)
-                      pr = by_num.get(PR_NUMBER)
-                      if not pr:
-                          print(f"PR #{PR_NUMBER} is not open; nothing to update.")
-                          return []
-                      sha = pr["head"]["sha"]
-                      return [(sha, by_sha[sha])]
-                  return list(by_sha.items())
-
-              if EVENT_NAME == "issue_comment":
+              if EVENT_NAME == "workflow_dispatch" and PR_NUMBER:
                   if not PR_NUMBER.isdigit():
-                      print(f"Invalid PR_NUMBER: {PR_NUMBER!r}", file=sys.stderr)
+                      print(f"Invalid pr_number: {PR_NUMBER!r}", file=sys.stderr)
                       sys.exit(1)
                   pr = by_num.get(PR_NUMBER)
                   if not pr:
                       print(f"PR #{PR_NUMBER} is not open; nothing to update.")
-                      return []
+                      return [], None
                   sha = pr["head"]["sha"]
-                  return [(sha, by_sha[sha])]
+                  return [(sha, by_sha[sha])], None
 
-              if not SHA_RE.match(HEAD_SHA):
-                  print(f"Invalid HEAD_SHA: {HEAD_SHA!r}", file=sys.stderr)
-                  sys.exit(1)
-
-              if EVENT_NAME == "pull_request_target":
-                  if not PR_NUMBER.isdigit():
-                      print(f"Invalid PR_NUMBER: {PR_NUMBER!r}", file=sys.stderr)
-                      sys.exit(1)
-                  targets = []
-                  if EVENT_ACTION == "closed":
-                      # If another open PR still points at HEAD_SHA, re-evaluate it
-                      # now that the closed PR has left the shared-head group.
-                      remaining = by_sha.get(HEAD_SHA, [])
-                      if remaining:
-                          targets.append((HEAD_SHA, remaining))
-                      else:
-                          print(f"PR #{PR_NUMBER} closed with no remaining open PRs on {HEAD_SHA}.")
-                      return targets
-
+              settle_sha = None
+              if EVENT_NAME == "issue_comment" and EVENT_ACTION == "edited" and PR_NUMBER.isdigit():
                   pr = by_num.get(PR_NUMBER)
-                  if pr and pr.get("head", {}).get("sha") == HEAD_SHA:
-                      targets.append((HEAD_SHA, by_sha[HEAD_SHA]))
-                  else:
-                      print(f"PR #{PR_NUMBER} moved past {HEAD_SHA} or closed; skipping {HEAD_SHA}.")
+                  if pr:
+                      settle_sha = (pr.get("head") or {}).get("sha")
 
-                  # On synchronize, if another open PR still points at BEFORE_SHA,
-                  # refresh that old SHA too now that this PR moved off it.
-                  if (
-                      EVENT_ACTION == "synchronize"
-                      and SHA_RE.match(BEFORE_SHA)
-                      and BEFORE_SHA != HEAD_SHA
-                      and by_sha.get(BEFORE_SHA)
-                  ):
-                      targets.append((BEFORE_SHA, by_sha[BEFORE_SHA]))
-                  return targets
-
-              # check_run event
-              matching = by_sha.get(HEAD_SHA, [])
-              if not matching:
-                  print(f"No open PR has head SHA {HEAD_SHA}; nothing to update.")
-                  return []
-              return [(HEAD_SHA, matching)]
+              return list(by_sha.items()), settle_sha
 
 
           def latest_coderabbit_run(head_sha: str):
@@ -237,17 +185,12 @@ jobs:
               return runs[-1]
 
 
-          def latest_coderabbit_run_settled(head_sha: str):
+          def latest_coderabbit_run_settled(head_sha: str, allow_wait: bool):
               run = latest_coderabbit_run(head_sha)
               # CodeRabbit can edit its review comment a few seconds before
               # flipping its check run from in_progress to completed. Wait briefly
-              # on comment edits so the status settles without racing.
-              if (
-                  EVENT_NAME == "issue_comment"
-                  and EVENT_ACTION == "edited"
-                  and run is not None
-                  and run.get("status") != "completed"
-              ):
+              # for the triggering PR's SHA so the status settles without racing.
+              if allow_wait and run is not None and run.get("status") != "completed":
                   for _ in range(6):
                       time.sleep(5)
                       run = latest_coderabbit_run(head_sha)
@@ -264,7 +207,7 @@ jobs:
               return None
 
 
-          def evaluate_and_post(head_sha: str, prs: list) -> None:
+          def evaluate_and_post(head_sha: str, prs: list, allow_wait: bool) -> None:
               if not SHA_RE.match(head_sha):
                   print(f"Skipping invalid SHA: {head_sha!r}", file=sys.stderr)
                   return
@@ -273,7 +216,7 @@ jobs:
                   any(lbl.get("name") == SKIP_LABEL for lbl in pr.get("labels", []))
                   for pr in prs
               )
-              run = latest_coderabbit_run_settled(head_sha)
+              run = latest_coderabbit_run_settled(head_sha, allow_wait)
               target_url = (
                   (run or {}).get("html_url")
                   or (run or {}).get("details_url")
@@ -323,6 +266,7 @@ jobs:
               print(f"Posted {STATUS_CONTEXT}={state} on {head_sha} ({pr_nums}): {description}")
 
 
-          for sha, target_prs in resolve_targets():
-              evaluate_and_post(sha, target_prs)
+          targets, settle_sha = resolve_targets()
+          for sha, target_prs in targets:
+              evaluate_and_post(sha, target_prs, allow_wait=(sha == settle_sha))
           PY
