@@ -8,29 +8,29 @@ Codename: stable
 Architectures: all
 Components: main
 Description: Eneru UPS Monitor packages (stable)
-Date: Fri, 13 Nov 2026 13:31:54 +0000
+Date: Tue, 15 Dec 2026 23:06:16 +0000
 MD5Sum:
- 2947094d4542d7e022c0509e4296f423 804 main/binary-all/Packages
- 90ce31313cb0cefec664661a32a56ba0 559 main/binary-all/Packages.gz
+ c0ea9bbe90f554fb0fb2ff1ea7eda6e0 804 main/binary-all/Packages
+ 62a2cc2f53f67c8022605d318896529c 559 main/binary-all/Packages.gz
 SHA1:
- afaf7d278592cca413026ad0439a8a8e905c71cf 804 main/binary-all/Packages
- 1a2deae71cecbcb570087fe93ddd74645184c5f9 559 main/binary-all/Packages.gz
+ f8793f8e20f269018f71563841accfa65affac5f 804 main/binary-all/Packages
+ c347121de21ab92e1da9def1d75ca9e76e4fe22f 559 main/binary-all/Packages.gz
 SHA256:
- be7eae34684f186fa35a58fa2c25ba419fe94a0bea315a6782f959a0568df4c1 804 main/binary-all/Packages
- 1f40c3b78e52e3e7f7c5982b851cd46e8f4dd853c2be0491f1e6c4c4daf1455b 559 main/binary-all/Packages.gz
+ 6e20906724a7be18260e7cf77998ba82f3bbb65786f202c164d2e0e1c933e53a 804 main/binary-all/Packages
+ fe3ed9eac2bf376148c7ef25dd1cac2f2470c9979c1d40cf248ad969e8d3b1ac 559 main/binary-all/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEEWVbOf3R4twP7zVv0hAK87i1Wf24FAmr3EUoACgkQhAK87i1W
-f25uzhAA0ZV7VuFhInwU4EmE8eciIuwGNGEAR53rOpj0hN20gFwzRTTPdt/Sgn8Y
-hNayJLfaQNuWROeUe8c9zhmhWS/wTmvZ4OuiQFNnXibOoICCgwVV69ey96Qlkv3s
-9KUDc5j7N0ls5VD/5Gu/BF2lmDGq0OollwdP184B9oxPP16Fqex5QWuKc0Ti4gf/
-6qdKLE3zhrq2lKFFVkZG1bRv9C6Rk0jwc+uSdO7TpL4vhtRS8rB7eyYnGhCsJ0Jx
-gCM/J5K5Ug2OLkHWh0y07vFVAi7P9obpjEjjEPRg6xBTuU6nAyzOxwN5zeDAdDkV
-iChKlkF/6mchpwBcl+at+Xe3XFBZDC4BzDLGnfy7SZl6j2gV4dSCvdKGPwpCPvvx
-nT77CpqYjl5GUayuEYPjPjDgqgp2KG4GBMc6jvmCOS7ZfwVjkbWQq4BFKYNiEsT+
-Wg1v0pQDj+LgUCkV6xt2hQ2XhXWFqVcOBfgcG4DKd/qM225DzWftTuJDM19C4GDx
-kAVLzO40ifgUlCAwhTq0BJNhzX8Np7E9x/x2nX6R4PF94IjzaF9DTBVQbMtpQLOa
-Duk252L0coJ1IAAaYBJ78s7jIJEnEhiFXmZZWS8ONhVdP5wWqVDYe4fwp8DMmZW4
-nAGBSVC05p6JzqPzv+q4k2wm3auKJw0Nt/UaH/nUT1o1nEBWwRw=
-=E+c+
+iQIzBAEBCgAdFiEEWVbOf3R4twP7zVv0hAK87i1Wf24FAmshx+gACgkQhAK87i1W
+f25O8w//QgnmCXrpU55208+6MK3C6+L0ZS+kNy2meuGS6UF8bcTyD0pOARXVzEii
+LH7J/1HpoHEAkqq0lLeK7ykzLvZ7Tbas0JekN1BNnysXFUYuNNqAsLWkbfTV+Dm3
+a2duo0DYUkEt94Vclxayb6A14C693X0o0kivbV7zEpkjZma58KvghswcwrewrEbe
+vN4CgROiGF6u85x7HU4jXD2PGBTBqf6zJ2WYdrft6k/5lXWIWnitV7GPzU1EZGwZ
+Ti7SxcE5dn7UPbM552nYIaNutFojpwsBVQg1Xd6NlPyZqkGOrsRWrMjQ4i7oo0U/
+tU0fHjim9wDle0lwlLPHv0UQaKtI+KUwq4Lh/imI6a6kkni+JRpnnhJmRbXAk/Pl
+8EvQYyWjXvRk1lBT3ofsr+9axzdIHywSEEH41anb1P2E5W281gaZUgcdhvFxozMM
+ozV1D7fFPebZD8zoSjZpUAm+3zcF5/ZjQUOqI3Ykg/dsJ+O+0l+YNfiFJQQEcslH
+Iih7+qKfdBtTUTOEi8rQ31AmfuNtto2YRdngewN8sZBz9nZ79srfrNJZpO5qTBvS
+QOslOAYu9nmzyZmN4Fbzl920GFWn+wdbpz/osvluA3nYeA2G+a7eDIqDM3aAU7uU
+YftqOeTVJdfR4hGd1oeeD9F0QDw1avL3ETvUNW6TiubJQv4VJQo=
+=pbkT
 -----END PGP SIGNATURE-----
