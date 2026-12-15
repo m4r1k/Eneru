@@ -163,9 +163,9 @@ Full mechanics: `docs/maintenance.md` ("Release mechanics").
 Three layers of AI review, all **manually invoked** so failing CI and intermediate WIP pushes do not waste review quota while the E2E suite already gates every push:
 
 1. **Pre-push:** spawn the `agent-skills:code-reviewer` skill as a SUBAGENT via the `Agent` tool (fresh context = independent opinion — a same-session review defends its own choices; findings come back P0-P3, triage before pushing). Record the reviewer's exact model identifier and reasoning level in the review audit trail when the runtime exposes them; never guess missing metadata.
-2. **After CI is green** (never before), post in PR comments:
+2. **After build/test CI is green** (all required checks except `coderabbit-gate`; never before), post in PR comments:
    `@coderabbitai full review` and `@pullfrog review`
-3. Triage findings, push fixes (CI re-runs), re-trigger AI review only if substantive new code was added. Merge when both GitHub-side reviewers + branch protection (`coderabbit-gate` included) are satisfied.
+3. Triage findings and push fixes (build/test CI re-runs). Because `coderabbit-gate` tracks the PR head SHA, **every** push that moves `HEAD` resets `coderabbit-gate` to `pending` — clear it by posting `@coderabbitai review` (or `@coderabbitai full review`) on the new head, or by applying the `skip-ai-review` label for trivial follow-up nits. Re-trigger `@pullfrog review` only if substantive new code was added. Merge when both GitHub-side reviewers + branch protection (`coderabbit-gate` included) are satisfied.
 
 **Skip all three for trivial PRs** (docs-only, version bumps + changelog promotion, typo fixes, minor `dependabot[bot]` bumps) — apply the **`skip-ai-review`** label on the PR so `coderabbit-gate` passes without burning quota; the CI gates are sufficient.
 

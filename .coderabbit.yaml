@@ -3,8 +3,9 @@
 #
 # We disable per-commit auto-review so failed CI runs and WIP pushes do not
 # waste CodeRabbit's OSS rate-limit budget. Push commits early so the GitHub
-# Actions E2E suite gates work-in-progress; once all commits are in AND CI is
-# fully green, manually trigger the review by posting:
+# Actions E2E suite gates work-in-progress; once all commits are in AND
+# build/test CI checks are green (everything except `coderabbit-gate`), manually
+# trigger the review by posting:
 #
 #     @coderabbitai full review
 #

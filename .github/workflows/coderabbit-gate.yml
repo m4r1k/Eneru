@@ -11,14 +11,27 @@
 #   2. A maintainer applies the `skip-ai-review` label (e.g. minor Dependabot
 #      bumps, docs-only edits, or release-cut commits).
 #
-# Security: `pull_request_target` is used only so fork and Dependabot PRs can
-# receive a commit status. This workflow never checks out PR code or executes
-# anything from the PR branch.
+# Triggers:
+# - `pull_request_target` seeds/refreshes the gate on PR open, push, and label
+#   changes (works on fork & Dependabot PRs without checking out PR code).
+# - `issue_comment` and `pull_request_review` (filtered to `coderabbitai[bot]`)
+#   re-evaluate the gate as soon as CodeRabbit finishes a manual review. These
+#   are essential because GitHub suppresses `check_run` workflow triggers when
+#   the commit's check suites include GitHub Actions runs.
+# - `check_run` is kept as an additional fast path when not suppressed.
+# - `workflow_dispatch` provides a manual backfill/re-evaluation escape hatch.
+#
+# Security: this workflow NEVER checks out PR code or executes anything from
+# the PR branch.
 name: CodeRabbit Gate
 
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted]
+  issue_comment:
+    types: [created, edited]
   check_run:
     types: [completed]
   workflow_dispatch:
@@ -35,18 +48,23 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: coderabbit-gate-${{ github.event.pull_request.head.sha || github.event.check_run.head_sha || inputs.pr_number || 'all' }}
+  group: coderabbit-gate-${{ github.event.pull_request.number || github.event.issue.number || github.event.check_run.pull_requests[0].number || github.event.check_run.head_sha || inputs.pr_number || 'all' }}
   cancel-in-progress: false
 
 jobs:
   evaluate:
     name: Evaluate CodeRabbit gate
     runs-on: ubuntu-latest
-    # GitHub Actions does not support filtering `on: check_run` by check name,
-    # so filter at the job level (non-CodeRabbit runs skip in 0s at zero cost).
     if: >-
-      github.event_name != 'check_run' ||
-      (github.event.check_run.name == 'CodeRabbit' &&
+      github.event_name == 'pull_request_target' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_review' &&
+       github.event.review.user.login == 'coderabbitai[bot]') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       github.event.comment.user.login == 'coderabbitai[bot]') ||
+      (github.event_name == 'check_run' &&
+       github.event.check_run.name == 'CodeRabbit' &&
        github.event.check_run.app.slug == 'coderabbitai')
     steps:
       - name: Evaluate CodeRabbit status and post commit status
@@ -54,8 +72,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number || '' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
@@ -63,6 +82,7 @@ jobs:
           import os
           import re
           import sys
+          import time
           import urllib.parse
           import urllib.request
           from collections import defaultdict
@@ -70,6 +90,7 @@ jobs:
           TOKEN = os.environ["GH_TOKEN"]
           REPO = os.environ["GITHUB_REPOSITORY"]
           EVENT_NAME = os.environ["EVENT_NAME"]
+          EVENT_ACTION = os.environ.get("EVENT_ACTION", "").strip()
           HEAD_SHA = os.environ.get("HEAD_SHA", "").strip()
           PR_NUMBER = os.environ.get("PR_NUMBER", "").strip()
           RUN_URL = os.environ["RUN_URL"]
@@ -109,20 +130,41 @@ jobs:
 
 
           def resolve_targets() -> list:
+              # Always evaluate ALL open PRs sharing a head SHA so every trigger
+              # applies the same shared-head policy (a waiver on one PR cannot
+              # satisfy another PR pointing at the same commit).
+              open_prs = list_open_prs()
+              by_sha = defaultdict(list)
+              by_num = {}
+              for pr in open_prs:
+                  sha = (pr.get("head") or {}).get("sha", "")
+                  if SHA_RE.match(sha):
+                      by_sha[sha].append(pr)
+                  by_num[str(pr.get("number", ""))] = pr
+
               if EVENT_NAME == "workflow_dispatch":
                   if PR_NUMBER:
                       if not PR_NUMBER.isdigit():
                           print(f"Invalid pr_number: {PR_NUMBER!r}", file=sys.stderr)
                           sys.exit(1)
-                      pr = gh_request("GET", f"/repos/{REPO}/pulls/{PR_NUMBER}")
-                      if pr.get("state") != "open":
+                      pr = by_num.get(PR_NUMBER)
+                      if not pr:
                           print(f"PR #{PR_NUMBER} is not open; nothing to update.")
                           return []
-                      return [(pr["head"]["sha"], [pr])]
-                  grouped = defaultdict(list)
-                  for pr in list_open_prs():
-                      grouped[pr["head"]["sha"]].append(pr)
-                  return list(grouped.items())
+                      sha = pr["head"]["sha"]
+                      return [(sha, by_sha[sha])]
+                  return list(by_sha.items())
+
+              if EVENT_NAME in ("issue_comment", "pull_request_review"):
+                  if not PR_NUMBER.isdigit():
+                      print(f"Invalid PR_NUMBER: {PR_NUMBER!r}", file=sys.stderr)
+                      sys.exit(1)
+                  pr = by_num.get(PR_NUMBER)
+                  if not pr:
+                      print(f"PR #{PR_NUMBER} is not open; nothing to update.")
+                      return []
+                  sha = pr["head"]["sha"]
+                  return [(sha, by_sha[sha])]
 
               if not SHA_RE.match(HEAD_SHA):
                   print(f"Invalid HEAD_SHA: {HEAD_SHA!r}", file=sys.stderr)
@@ -132,16 +174,14 @@ jobs:
                   if not PR_NUMBER.isdigit():
                       print(f"Invalid PR_NUMBER: {PR_NUMBER!r}", file=sys.stderr)
                       sys.exit(1)
-                  pr = gh_request("GET", f"/repos/{REPO}/pulls/{PR_NUMBER}")
-                  if pr.get("state") != "open" or pr.get("head", {}).get("sha") != HEAD_SHA:
+                  pr = by_num.get(PR_NUMBER)
+                  if not pr or pr.get("head", {}).get("sha") != HEAD_SHA:
                       print(f"PR #{PR_NUMBER} moved past {HEAD_SHA} or closed; skipping.")
                       return []
-                  return [(HEAD_SHA, [pr])]
+                  return [(HEAD_SHA, by_sha[HEAD_SHA])]
 
-              # check_run event: match against live open PRs (reliable for fork & bot PRs).
-              matching = [
-                  pr for pr in list_open_prs() if pr.get("head", {}).get("sha") == HEAD_SHA
-              ]
+              # check_run event
+              matching = by_sha.get(HEAD_SHA, [])
               if not matching:
                   print(f"No open PR has head SHA {HEAD_SHA}; nothing to update.")
                   return []
@@ -165,6 +205,24 @@ jobs:
               return runs[-1]
 
 
+          def latest_coderabbit_run_settled(head_sha: str):
+              run = latest_coderabbit_run(head_sha)
+              # CodeRabbit can post/edit its review comment a few seconds before
+              # flipping its check run from in_progress to completed. Wait briefly
+              # on completion-adjacent events so the status settles without racing.
+              should_wait = (
+                  EVENT_NAME == "pull_request_review"
+                  or (EVENT_NAME == "issue_comment" and EVENT_ACTION == "edited")
+              )
+              if should_wait and run is not None and run.get("status") != "completed":
+                  for _ in range(6):
+                      time.sleep(5)
+                      run = latest_coderabbit_run(head_sha)
+                      if run is None or run.get("status") == "completed":
+                          break
+              return run
+
+
           def evaluate_and_post(head_sha: str, prs: list) -> None:
               if not SHA_RE.match(head_sha):
                   print(f"Skipping invalid SHA: {head_sha!r}", file=sys.stderr)
@@ -174,7 +232,7 @@ jobs:
                   any(lbl.get("name") == SKIP_LABEL for lbl in pr.get("labels", []))
                   for pr in prs
               )
-              run = latest_coderabbit_run(head_sha)
+              run = latest_coderabbit_run_settled(head_sha)
               target_url = (
                   (run or {}).get("html_url")
                   or (run or {}).get("details_url")
