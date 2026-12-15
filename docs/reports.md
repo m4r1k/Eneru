@@ -70,8 +70,8 @@ module (no extra dependency). PDF output is not included this round.
 
 Reports are delivered as **INFO** notifications tagged `category="report"`. That
 category is the notification queue's coalescing concept — it is **not** the
-[`notifications.suppress`](notifications.md) mechanism (which only mutes specific
-power-event names). Reports are gated **solely** by `reports.enabled` plus the
+[`notifications.suppress`](notifications.md) mechanism (which mutes specific
+power, health, or routine daemon lifecycle event names). Reports are gated **solely** by `reports.enabled` plus the
 per-period toggles; you cannot accidentally suppress a report by muting an event.
 
 The shared scheduler records the last send time per period in the stats `meta`

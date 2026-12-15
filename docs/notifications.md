@@ -294,27 +294,39 @@ notifications:
     - AVR_BOOST_ACTIVE
     - AVR_TRIM_ACTIVE
     - AVR_INACTIVE
+    - DAEMON_LIFECYCLE
 ```
 
-Suppression mutes notifications only. The log and SQLite `events` table still record the event with `notification_sent=0`.
+Suppression mutes notifications only (entries are case-insensitive). The log and SQLite `events` table still record the event with `notification_sent=0`, and daemon lifecycle bookkeeping (shutdown markers, `meta.last_seen_version`, outage-closing `POWER_RESTORED` events, and superseding stale lifecycle rows) continues to run. When `DAEMON_STOP` is muted, Eneru also skips scheduling the deferred stop delivery timer.
 
 Allowed event names:
 
-| Event |
-|-------|
-| `POWER_RESTORED` |
-| `VOLTAGE_NORMALIZED` |
-| `AVR_BOOST_ACTIVE` |
-| `AVR_TRIM_ACTIVE` |
-| `AVR_INACTIVE` |
-| `BYPASS_MODE_INACTIVE` |
-| `OVERLOAD_RESOLVED` |
-| `CONNECTION_RESTORED` |
-| `VOLTAGE_AUTODETECT_MISMATCH` |
-| `VOLTAGE_FLAP_SUPPRESSED` |
-| `BATTERY_CHARGE_ANOMALY` |
+| Event | Notes |
+|-------|-------|
+| `POWER_RESTORED` | |
+| `VOLTAGE_NORMALIZED` | |
+| `AVR_BOOST_ACTIVE` | |
+| `AVR_TRIM_ACTIVE` | |
+| `AVR_INACTIVE` | |
+| `BYPASS_MODE_INACTIVE` | |
+| `OVERLOAD_RESOLVED` | |
+| `CONNECTION_RESTORED` | |
+| `VOLTAGE_AUTODETECT_MISMATCH` | |
+| `VOLTAGE_FLAP_SUPPRESSED` | |
+| `BATTERY_CHARGE_ANOMALY` | |
+| `DAEMON_START` | Fresh or long-gap daemon startup |
+| `DAEMON_STOP` | Graceful stop on SIGTERM/SIGINT |
+| `DAEMON_RESTARTED` | Quick graceful restart (< 30 s) |
+| `DAEMON_UPGRADED` | Package or pip upgrade startup |
+| `DAEMON_RECOVERED` | Startup after power-loss shutdown (see 24 h safety cap below) |
+| `DAEMON_LIFECYCLE` | Shorthand alias expanding to all five `DAEMON_*` events above |
 
-Safety-critical events cannot be suppressed. Validation rejects them:
+**`DAEMON_RECOVERED` safeguards:**
+
+- **Rolling 24-hour breakthrough limit:** if `DAEMON_RECOVERED` is muted and five power-loss recoveries occur within a rolling 24-hour window, the fifth breaks through as a `warning` notification and resets the window so repeated outage/reboot loops cannot go unnoticed.
+- **No-coalesce preservation:** while `DAEMON_RECOVERED` is muted, Eneru skips folding pending `shutdown` and `shutdown_summary` rows into the recovery message so undelivered safety-critical shutdown alerts from the outage still deliver normally.
+
+Safety-critical power and crash events cannot be suppressed. Validation rejects them (and runtime ignores them even if validation is bypassed):
 
 | Blocked event |
 |---------------|
@@ -324,7 +336,11 @@ Safety-critical events cannot be suppressed. Validation rejects them:
 | `BYPASS_MODE_ACTIVE` |
 | `ON_BATTERY` |
 | `CONNECTION_LOST` |
+| `DAEMON_AFTER_CRASH` |
+| `DAEMON_RESTARTED_AFTER_FATAL` |
 | Any event starting with `SHUTDOWN_` |
+
+Live `FATAL ERROR` and multi-UPS `Monitor Crashed` failure notifications are also never suppressed.
 
 ## Inspect notification history
 

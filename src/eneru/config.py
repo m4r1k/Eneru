@@ -339,12 +339,13 @@ class NotificationsConfig:
     retry_backoff_max: int = 300
 
 
-# Power events whose notifications cannot be suppressed via
+# Power and failure events whose notifications cannot be suppressed via
 # `notifications.suppress`. Allowing a user to silence these would
 # defeat the safety contract: an unannounced sustained over-voltage,
-# brownout, overload, bypass-active, or shutdown can damage hardware
-# or data. ``voltage_hysteresis_seconds`` exists for tuning noise on
-# transient flaps without losing the alert when it matters.
+# brownout, overload, bypass-active, shutdown, or daemon crash can hide
+# hardware/data damage or a silently dead monitor.
+# ``voltage_hysteresis_seconds`` exists for tuning noise on transient
+# voltage flaps without losing the alert when it matters.
 SAFETY_CRITICAL_EVENTS: frozenset = frozenset({
     "OVER_VOLTAGE_DETECTED",
     "BROWNOUT_DETECTED",
@@ -352,12 +353,31 @@ SAFETY_CRITICAL_EVENTS: frozenset = frozenset({
     "BYPASS_MODE_ACTIVE",
     "ON_BATTERY",
     "CONNECTION_LOST",
+    "DAEMON_AFTER_CRASH",
+    "DAEMON_RESTARTED_AFTER_FATAL",
     # Shutdown-family events: any event name beginning with "SHUTDOWN"
     # is blocked dynamically in validation, not enumerated here.
 })
 
-# Event names that ARE allowed in notifications.suppress (anything not
-# in this set is rejected to catch typos). Order is informational only.
+# Routine daemon lifecycle events that may be muted via
+# `notifications.suppress` (e.g. when systemd is already monitored
+# externally). Crash/fatal notifications stay in SAFETY_CRITICAL_EVENTS.
+DAEMON_LIFECYCLE_EVENTS: frozenset = frozenset({
+    "DAEMON_START",
+    "DAEMON_STOP",
+    "DAEMON_RESTARTED",
+    "DAEMON_UPGRADED",
+    "DAEMON_RECOVERED",
+})
+
+# Shorthand group aliases accepted in `notifications.suppress`.
+SUPPRESS_ALIASES: Dict[str, frozenset] = {
+    "DAEMON_LIFECYCLE": DAEMON_LIFECYCLE_EVENTS,
+}
+
+# Event names (and shorthand aliases) that ARE allowed in
+# `notifications.suppress` (anything not in this set is rejected to
+# catch typos). Order is informational only.
 SUPPRESSIBLE_EVENTS: frozenset = frozenset({
     "POWER_RESTORED",
     "VOLTAGE_NORMALIZED",
@@ -370,7 +390,31 @@ SUPPRESSIBLE_EVENTS: frozenset = frozenset({
     "VOLTAGE_AUTODETECT_MISMATCH",
     "VOLTAGE_FLAP_SUPPRESSED",
     "BATTERY_CHARGE_ANOMALY",
-})
+    "DAEMON_LIFECYCLE",
+}) | DAEMON_LIFECYCLE_EVENTS
+
+
+def expand_suppressed_events(suppress: Any) -> frozenset:
+    """Return normalized, alias-expanded event names from ``notifications.suppress``.
+
+    Normalizes case/whitespace, expands shorthand aliases (such as
+    ``DAEMON_LIFECYCLE``), and strips any ``SAFETY_CRITICAL_EVENTS`` or
+    ``SHUTDOWN*`` names even if a caller bypassed ``validate_config``.
+    """
+    if not isinstance(suppress, (list, tuple, set, frozenset)):
+        return frozenset()
+    expanded = set()
+    for ev in suppress:
+        name = str(ev).strip().upper()
+        if not name:
+            continue
+        if name in SUPPRESS_ALIASES:
+            expanded.update(SUPPRESS_ALIASES[name])
+        elif name in SAFETY_CRITICAL_EVENTS or name.startswith("SHUTDOWN"):
+            continue
+        else:
+            expanded.add(name)
+    return frozenset(expanded)
 
 
 @dataclass

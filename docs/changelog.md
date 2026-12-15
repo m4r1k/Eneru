@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.2.4] - 2026-12-15
+
+### Added
+
+- **Routine daemon lifecycle notifications can now be muted via `notifications.suppress`.**
+  Operators who already monitor systemd units elsewhere can silence start,
+  stop, restart, upgrade, and recovery chatter without turning off power
+  alerts. (#147)
+  - Accepts `DAEMON_START`, `DAEMON_STOP`, `DAEMON_RESTARTED`,
+    `DAEMON_UPGRADED`, `DAEMON_RECOVERED`, or the shorthand `DAEMON_LIFECYCLE`
+    (which expands to all five). The config editor lists these choices too, and
+    runtime suppression now matches the validator's case-insensitive lookup.
+  - Crash and fatal recovery events (`DAEMON_AFTER_CRASH`,
+    `DAEMON_RESTARTED_AFTER_FATAL`) are rejected by `eneru validate` and
+    stripped at runtime; live `FATAL ERROR` and multi-UPS `Monitor Crashed`
+    alerts are never suppressed.
+  - Muting `DAEMON_RECOVERED` has a safety limit: if five power-loss
+    recoveries happen within a rolling 24-hour window, the fifth breaks through
+    as a warning notification and resets the window. While a recovery is
+    suppressed, Eneru skips shutdown coalescing so any undelivered emergency
+    shutdown notifications from the outage still ship normally.
+  - Suppression only skips notification delivery (and the deferred stop timer
+    on `DAEMON_STOP`). Logs, SQLite `events` rows (recorded with
+    `notification_sent=0`), outage-closing `POWER_RESTORED` events, and
+    on-disk markers keep running as before.
+
 ### Fixed
 
 - **Unit tests pass inside a running container.** About 23 tests read the real

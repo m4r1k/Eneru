@@ -720,5 +720,246 @@ echo ""
 echo "=== Test 35 PASSED: single notification per restart verified ==="
 )
 
+# ======================================================================
+# Test 75: Lifecycle notification suppression and 24h recovery cap (#147)
+#
+# Contract:
+#   - `notifications.suppress: [DAEMON_LIFECYCLE]` mutes DAEMON_START,
+#     DAEMON_STOP, DAEMON_RESTARTED, DAEMON_UPGRADED, and DAEMON_RECOVERED.
+#   - Bookkeeping stays intact: events rows land with notification_sent=0,
+#     shutdown markers are written/consumed, and POWER_RESTORED still
+#     closes the outage band on recovery.
+#   - Suppressed DAEMON_RECOVERED does NOT coalesce/cancel pending
+#     safety-critical shutdown rows.
+#   - The 5th DAEMON_RECOVERED inside a rolling 24h window breaks through
+#     as a warning notification and resets the ledger.
+#   - DAEMON_AFTER_CRASH is safety-critical and never suppressed.
+# ======================================================================
+(
+echo ""
+echo ">>> Running: Test 75: Lifecycle notification suppression and recovery cap (issue #147)"
+
+rm -rf /tmp/eneru-e2e-lifecycle-suppress /tmp/eneru-e2e-lifecycle-suppress-*
+mkdir -p /tmp/eneru-e2e-lifecycle-suppress
+apply_scenario online-charging
+
+CFG="/tmp/config-e2e-lifecycle-suppress.yaml"
+cat > "$CFG" << 'EOF'
+ups:
+  name: "TestUPS@localhost:3493"
+  display_name: "E2E Lifecycle Suppress UPS"
+  check_interval: 1
+
+triggers:
+  low_battery_threshold: 5
+  critical_runtime_threshold: 1
+  depletion:
+    window: 300
+    critical_rate: 1000.0
+    grace_period: 300
+  extended_time:
+    enabled: false
+
+statistics:
+  db_directory: "/tmp/eneru-e2e-lifecycle-suppress"
+  retention:
+    raw_hours: 24
+    agg_5min_days: 30
+    agg_hourly_days: 1825
+
+behavior:
+  dry_run: true
+
+logging:
+  file: null
+  state_file: "/tmp/eneru-e2e-lifecycle-suppress-state"
+  battery_history_file: "/tmp/eneru-e2e-lifecycle-suppress-history"
+  shutdown_flag_file: "/tmp/eneru-e2e-lifecycle-suppress-shutdown-flag"
+
+notifications:
+  enabled: true
+  urls:
+    - "json://192.0.2.1/notify"
+  timeout: 1
+  retry_interval: 1
+  retry_backoff_max: 5
+  max_attempts: 0
+  suppress:
+    - DAEMON_LIFECYCLE
+
+local_shutdown:
+  enabled: false
+EOF
+
+DB="/tmp/eneru-e2e-lifecycle-suppress/default.db"
+MARKER="/tmp/eneru-e2e-lifecycle-suppress/.shutdown_state.json"
+VER=$(python3 -c "from eneru.version import __version__; print(__version__)")
+
+wait_for_sql_ge() {
+  local query="$1"
+  local expected="$2"
+  local val=""
+  for _ in $(seq 1 40); do
+    val=$(sqlite3 "$DB" "$query" 2>/dev/null || echo "0")
+    if [ -n "$val" ] && [ "$val" -ge "$expected" ] 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Timed out waiting for SQL ($query) >= $expected (got '$val')"
+  return 1
+}
+
+# Validate accepts DAEMON_LIFECYCLE.
+eneru validate --config "$CFG" > /tmp/test75-validate.log 2>&1 || {
+  echo "FAIL (75a): eneru validate rejected DAEMON_LIFECYCLE"
+  cat /tmp/test75-validate.log
+  exit 1
+}
+
+# --- Run 1: fresh start + graceful SIGTERM stop ---
+eneru run --config "$CFG" > /tmp/test75-run1.log 2>&1 &
+ENERU_PID=$!
+wait_for_sql_ge "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START';" 1 || {
+  kill -TERM $ENERU_PID 2>/dev/null || true
+  wait $ENERU_PID 2>/dev/null || true
+  cat /tmp/test75-run1.log
+  exit 1
+}
+kill -TERM $ENERU_PID 2>/dev/null || true
+wait $ENERU_PID 2>/dev/null || true
+
+lifecycle_rows=$(sqlite3 "$DB" "SELECT COUNT(*) FROM notifications WHERE category='lifecycle';")
+start_muted=$(sqlite3 "$DB" "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START' AND notification_sent=0;")
+stop_muted=$(sqlite3 "$DB" "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_STOP' AND notification_sent=0;")
+if [ "$lifecycle_rows" != "0" ] || [ "$start_muted" != "1" ] || [ "$stop_muted" != "1" ] || [ ! -f "$MARKER" ]; then
+  echo "FAIL (75a): lifecycle_rows=$lifecycle_rows start_muted=$start_muted stop_muted=$stop_muted marker=$(test -f "$MARKER" && echo yes || echo no)"
+  cat /tmp/test75-run1.log
+  exit 1
+fi
+echo "PASS (75a): DAEMON_START and DAEMON_STOP muted while events and shutdown marker persist"
+
+# --- Run 2: quick restart within 30s ---
+eneru run --config "$CFG" > /tmp/test75-run2.log 2>&1 &
+ENERU_PID=$!
+wait_for_sql_ge "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START';" 2 || {
+  kill -TERM $ENERU_PID 2>/dev/null || true
+  wait $ENERU_PID 2>/dev/null || true
+  cat /tmp/test75-run2.log
+  exit 1
+}
+kill -TERM $ENERU_PID 2>/dev/null || true
+wait $ENERU_PID 2>/dev/null || true
+
+lifecycle_rows=$(sqlite3 "$DB" "SELECT COUNT(*) FROM notifications WHERE category='lifecycle';")
+restarted_muted=$(sqlite3 "$DB" "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_RESTARTED' AND notification_sent=0;")
+if [ "$lifecycle_rows" != "0" ] || [ "$restarted_muted" != "1" ]; then
+  echo "FAIL (75b): lifecycle_rows=$lifecycle_rows restarted_muted=$restarted_muted"
+  cat /tmp/test75-run2.log
+  exit 1
+fi
+echo "PASS (75b): DAEMON_RESTARTED muted with notification_sent=0"
+
+# --- Run 3: suppressed DAEMON_RECOVERED (1st in 24h) preserves pending shutdown row ---
+# Seed an older decoy `general` row ahead of the `shutdown` row so the
+# worker blocks on the decoy's 1s connect timeout while startup runs and
+# the `shutdown` row is guaranteed to be `status='pending'` when
+# `_emit_lifecycle_startup_notification` evaluates coalescing.
+NOW=$(date +%s)
+printf '{"shutdown_at": %s, "version": "%s", "reason": "sequence_complete"}\n' "$((NOW - 5))" "$VER" > "$MARKER"
+sqlite3 "$DB" \
+  "INSERT INTO notifications (ts, body, notify_type, category, status, attempts) \
+   VALUES ($((NOW - 100)), 'E2E worker busy decoy', 'info', 'general', 'pending', 0), \
+          ($((NOW - 8)), 'EMERGENCY SHUTDOWN INITIATED!\nReason: E2E battery critical', 'failure', 'shutdown', 'pending', 0);"
+
+eneru run --config "$CFG" > /tmp/test75-run3.log 2>&1 &
+ENERU_PID=$!
+wait_for_sql_ge "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START';" 3 || {
+  kill -TERM $ENERU_PID 2>/dev/null || true
+  wait $ENERU_PID 2>/dev/null || true
+  cat /tmp/test75-run3.log
+  exit 1
+}
+kill -TERM $ENERU_PID 2>/dev/null || true
+wait $ENERU_PID 2>/dev/null || true
+
+lifecycle_rows=$(sqlite3 "$DB" "SELECT COUNT(*) FROM notifications WHERE category IN ('lifecycle', 'lifecycle_alert');")
+rec_muted=$(sqlite3 "$DB" "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_RECOVERED' AND notification_sent=0;")
+pr_rows=$(sqlite3 "$DB" "SELECT COUNT(*) FROM events WHERE event_type='POWER_RESTORED';")
+shutdown_preserved=$(sqlite3 "$DB" "SELECT COUNT(*) FROM notifications WHERE category='shutdown' AND status IN ('pending', 'delivering') AND cancel_reason IS NULL;")
+if [ "$lifecycle_rows" != "0" ] || [ "$rec_muted" != "1" ] || [ "$pr_rows" -lt "1" ] || [ "$shutdown_preserved" != "1" ]; then
+  echo "FAIL (75c): lifecycle_rows=$lifecycle_rows rec_muted=$rec_muted pr_rows=$pr_rows shutdown_preserved=$shutdown_preserved"
+  sqlite3 "$DB" "SELECT id, category, status, cancel_reason, substr(body,1,60) FROM notifications;"
+  cat /tmp/test75-run3.log
+  exit 1
+fi
+echo "PASS (75c): suppressed DAEMON_RECOVERED keeps pending shutdown row uncoalesced and logs POWER_RESTORED"
+
+# --- Run 4: 5th DAEMON_RECOVERED within 24h breaks through as warning ---
+NOW=$(date +%s)
+sqlite3 "$DB" \
+  "INSERT INTO meta(key,value) VALUES('recovered_suppressed_timestamps','[$((NOW - 3600)),$((NOW - 2400)),$((NOW - 1200)),$((NOW - 600))]') \
+   ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+printf '{"shutdown_at": %s, "version": "%s", "reason": "sequence_complete"}\n' "$((NOW - 5))" "$VER" > "$MARKER"
+
+eneru run --config "$CFG" > /tmp/test75-run4.log 2>&1 &
+ENERU_PID=$!
+wait_for_sql_ge "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START';" 4 || {
+  kill -TERM $ENERU_PID 2>/dev/null || true
+  wait $ENERU_PID 2>/dev/null || true
+  cat /tmp/test75-run4.log
+  exit 1
+}
+kill -TERM $ENERU_PID 2>/dev/null || true
+wait $ENERU_PID 2>/dev/null || true
+
+breakthrough_rows=$(sqlite3 "$DB" \
+  "SELECT COUNT(*) FROM notifications \
+   WHERE category='lifecycle_alert' AND notify_type='warning' \
+     AND status != 'cancelled' AND cancel_reason IS NULL \
+     AND body LIKE '%5 power-loss recoveries within 24h%';")
+ledger_after=$(sqlite3 "$DB" "SELECT value FROM meta WHERE key='recovered_suppressed_timestamps';")
+if [ "$breakthrough_rows" != "1" ] || [ "$ledger_after" != "[]" ]; then
+  echo "FAIL (75d): breakthrough_rows=$breakthrough_rows ledger_after='$ledger_after'"
+  sqlite3 "$DB" "SELECT id, category, notify_type, status, cancel_reason, substr(body,1,120) FROM notifications;"
+  cat /tmp/test75-run4.log
+  exit 1
+fi
+echo "PASS (75d): 5th DAEMON_RECOVERED within 24h broke through as warning and reset ledger"
+
+# --- Run 5: DAEMON_AFTER_CRASH is never suppressed AND prior breakthrough survives restart ---
+rm -f "$MARKER"
+eneru run --config "$CFG" > /tmp/test75-run5.log 2>&1 &
+ENERU_PID=$!
+wait_for_sql_ge "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START';" 5 || {
+  kill -TERM $ENERU_PID 2>/dev/null || true
+  wait $ENERU_PID 2>/dev/null || true
+  cat /tmp/test75-run5.log
+  exit 1
+}
+kill -TERM $ENERU_PID 2>/dev/null || true
+wait $ENERU_PID 2>/dev/null || true
+
+breakthrough_survived=$(sqlite3 "$DB" \
+  "SELECT COUNT(*) FROM notifications \
+   WHERE category='lifecycle_alert' AND notify_type='warning' \
+     AND status != 'cancelled' AND cancel_reason IS NULL \
+     AND body LIKE '%5 power-loss recoveries within 24h%';")
+crash_rows=$(sqlite3 "$DB" \
+  "SELECT COUNT(*) FROM notifications \
+   WHERE category='lifecycle_alert' AND status != 'cancelled' \
+     AND body LIKE '%after crash%';")
+if [ "$breakthrough_survived" != "1" ] || [ "$crash_rows" != "1" ]; then
+  echo "FAIL (75e): breakthrough_survived=$breakthrough_survived crash_rows=$crash_rows"
+  sqlite3 "$DB" "SELECT id, category, notify_type, status, cancel_reason, substr(body,1,120) FROM notifications;"
+  cat /tmp/test75-run5.log
+  exit 1
+fi
+echo "PASS (75e): DAEMON_AFTER_CRASH still notified despite DAEMON_LIFECYCLE suppression"
+
+echo ""
+echo "=== Test 75 PASSED: lifecycle notification suppression verified ==="
+)
+
 echo ""
 echo "=== Group 'stats' completed successfully ==="

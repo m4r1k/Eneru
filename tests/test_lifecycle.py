@@ -23,10 +23,16 @@ from eneru.lifecycle import (
     EVENT_TYPE_DAEMON_RESTARTED,
     EVENT_TYPE_DAEMON_RESTARTED_AFTER_FATAL,
     EVENT_TYPE_DAEMON_START,
+    EVENT_TYPE_DAEMON_STOP,
     EVENT_TYPE_DAEMON_UPGRADED,
+    NOTIFICATION_CATEGORY_LIFECYCLE,
+    NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
     REASON_FATAL,
     REASON_SEQUENCE_COMPLETE,
     REASON_SIGNAL,
+    RECOVERED_SUPPRESS_LIMIT,
+    RECOVERED_SUPPRESS_META_KEY,
+    RECOVERED_SUPPRESS_WINDOW_SECS,
     RESTART_DOWNTIME_THRESHOLD_SECS,
     SHUTDOWN_MARKER_NAME,
     UPGRADE_MARKER_NAME,
@@ -35,6 +41,9 @@ from eneru.lifecycle import (
     coalesce_recovered_with_prev_shutdown,
     delete_shutdown_marker,
     delete_upgrade_marker,
+    evaluate_recovered_suppression,
+    format_recovered_breakthrough,
+    lifecycle_notification_category,
     poweroff_command_parts,
     read_shutdown_marker,
     read_upgrade_marker,
@@ -702,3 +711,194 @@ class TestCoalesceRecoveredWithPrevShutdown:
                 assert row == ("cancelled", "coalesced")
         finally:
             s.close()
+
+
+class TestRecoveredSuppressionRollingWindow:
+    """Issue #147: rolling 24h breakthrough cap for suppressed DAEMON_RECOVERED."""
+
+    def _store(self, tmp_path):
+        s = StatsStore(tmp_path / "rec.db")
+        s.open()
+        return s
+
+    @pytest.mark.unit
+    def test_four_suppressed_then_fifth_breaks_through_and_resets(self, tmp_path):
+        s = self._store(tmp_path)
+        try:
+            base = 1_700_000_000
+            for i in range(1, RECOVERED_SUPPRESS_LIMIT):
+                breakthrough, count = evaluate_recovered_suppression(
+                    s, now_ts=base + i * 60,
+                )
+                assert breakthrough is False
+                assert count == i
+
+            # 5th recovery inside 24h breaks through and resets the ledger.
+            breakthrough, count = evaluate_recovered_suppression(
+                s, now_ts=base + 600,
+            )
+            assert breakthrough is True
+            assert count == RECOVERED_SUPPRESS_LIMIT
+            assert json.loads(s.get_meta(RECOVERED_SUPPRESS_META_KEY)) == []
+
+            # 6th recovery starts a fresh window.
+            breakthrough, count = evaluate_recovered_suppression(
+                s, now_ts=base + 660,
+            )
+            assert breakthrough is False
+            assert count == 1
+        finally:
+            s.close()
+
+    @pytest.mark.unit
+    def test_entries_older_than_24h_expire_from_window(self, tmp_path):
+        s = self._store(tmp_path)
+        try:
+            base = 1_700_000_000
+            for i in range(4):
+                assert evaluate_recovered_suppression(
+                    s, now_ts=base + i * 60,
+                ) == (False, i + 1)
+
+            # 24h + 1s after the last entry -> all 4 old entries pruned.
+            later = base + 3 * 60 + RECOVERED_SUPPRESS_WINDOW_SECS + 1
+            breakthrough, count = evaluate_recovered_suppression(s, now_ts=later)
+            assert breakthrough is False
+            assert count == 1
+        finally:
+            s.close()
+
+    @pytest.mark.unit
+    def test_sliding_window_keeps_only_recent_timestamps(self, tmp_path):
+        s = self._store(tmp_path)
+        try:
+            base = 1_700_000_000
+            # Two old entries (outside 24h) + two recent entries.
+            s.set_meta(
+                RECOVERED_SUPPRESS_META_KEY,
+                json.dumps([
+                    base - RECOVERED_SUPPRESS_WINDOW_SECS - 10,
+                    base - RECOVERED_SUPPRESS_WINDOW_SECS - 1,
+                    base - 3600,
+                    base - 1800,
+                ]),
+            )
+            assert evaluate_recovered_suppression(s, now_ts=base) == (False, 3)
+            assert evaluate_recovered_suppression(s, now_ts=base + 10) == (False, 4)
+            assert evaluate_recovered_suppression(s, now_ts=base + 20) == (True, 5)
+        finally:
+            s.close()
+
+    @pytest.mark.unit
+    def test_degrades_gracefully_without_store_or_with_corrupt_meta(self, tmp_path):
+        # Missing/closed store fails safe so suppression cannot silently mask
+        # repeated recoveries when the ledger is unreachable.
+        assert evaluate_recovered_suppression(None, now_ts=1000) == (True, 0)
+
+        class _ClosedStore:
+            _conn = None
+
+        assert evaluate_recovered_suppression(_ClosedStore(), now_ts=1000) == (True, 0)
+
+        s = self._store(tmp_path)
+        try:
+            # Corrupt JSON
+            s.set_meta(RECOVERED_SUPPRESS_META_KEY, "{not-json")
+            assert evaluate_recovered_suppression(s, now_ts=2000) == (False, 1)
+            # Non-list JSON
+            s.set_meta(RECOVERED_SUPPRESS_META_KEY, '{"a": 1}')
+            assert evaluate_recovered_suppression(s, now_ts=2010) == (False, 1)
+            # Mixed bad (bool, non-numeric, far-future) + valid items in list
+            s.set_meta(
+                RECOVERED_SUPPRESS_META_KEY,
+                json.dumps([
+                    "oops",
+                    None,
+                    True,
+                    False,
+                    2020 + RECOVERED_SUPPRESS_WINDOW_SECS + 500,
+                    2000,
+                ]),
+            )
+            assert evaluate_recovered_suppression(s, now_ts=2020) == (False, 2)
+        finally:
+            s.close()
+
+    @pytest.mark.unit
+    def test_fails_safe_on_meta_read_or_write_failures(self):
+        class _BadReadStore:
+            _conn = object()
+
+            def get_meta(self, _key):
+                raise RuntimeError("db locked")
+
+        assert evaluate_recovered_suppression(_BadReadStore(), now_ts=1000) == (True, 0)
+
+        class _BadWriteRaiseStore:
+            _conn = object()
+
+            def get_meta(self, _key):
+                return "[]"
+
+            def set_meta(self, _key, _val):
+                raise RuntimeError("readonly")
+
+        assert evaluate_recovered_suppression(
+            _BadWriteRaiseStore(), now_ts=1000,
+        ) == (True, 0)
+
+        class _BadWriteFalseStore:
+            _conn = object()
+
+            def get_meta(self, _key):
+                return "[]"
+
+            def set_meta(self, _key, _val):
+                return False
+
+        assert evaluate_recovered_suppression(
+            _BadWriteFalseStore(), now_ts=1000,
+        ) == (True, 0)
+
+        # If the 5th recovery's ledger reset also fails, report tracking
+        # failure (True, 0) so the operator knows the ledger did not reset.
+        class _FifthWriteFalseStore:
+            _conn = object()
+
+            def get_meta(self, _key):
+                return json.dumps([900, 920, 940, 960])
+
+            def set_meta(self, _key, _val):
+                return False
+
+        assert evaluate_recovered_suppression(
+            _FifthWriteFalseStore(), now_ts=1000,
+        ) == (True, 0)
+
+    @pytest.mark.unit
+    def test_format_recovered_breakthrough_and_stop_constant(self):
+        assert EVENT_TYPE_DAEMON_STOP == "DAEMON_STOP"
+        msg = format_recovered_breakthrough("📊  **Eneru Recovered**", 5)
+        assert "📊  **Eneru Recovered**" in msg
+        assert "5 power-loss recoveries within 24h" in msg
+
+        err_msg = format_recovered_breakthrough("📊  **Eneru Recovered**", 0)
+        assert "could not update the 24h recovery ledger" in err_msg
+
+    @pytest.mark.unit
+    def test_lifecycle_notification_category_separates_alerts_from_routine(self):
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_START
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_RECOVERED, recovered_breakthrough=False,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_RECOVERED, recovered_breakthrough=True,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE_ALERT
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_AFTER_CRASH,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE_ALERT
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_RESTARTED_AFTER_FATAL,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE_ALERT
