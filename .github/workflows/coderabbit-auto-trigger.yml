@@ -1,0 +1,213 @@
+# Applies the `ci-green` label to open non-draft PRs once all 12 required
+# build/test CI checks pass, triggering CodeRabbit automatically (via
+# `.coderabbit.yaml` `reviews.auto_review.labels: ["ci-green", "!skip-ai-review"]`)
+# without wasting review quota on red CI or requiring a PAT secret.
+#
+# Security: `workflow_run` always loads from the default branch (`main`) and
+# never checks out or executes PR code.
+name: CodeRabbit Auto-Trigger
+
+on:
+  workflow_run:
+    workflows: ["Validate", "Integration", "E2E Tests"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  checks: read
+  pull-requests: write
+
+jobs:
+  trigger:
+    name: Apply ci-green label when build/test CI is green
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.event == 'pull_request'
+    concurrency:
+      group: coderabbit-auto-trigger
+      cancel-in-progress: false
+    steps:
+      - name: Check required build/test CI and apply ci-green label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          TOKEN = os.environ["GH_TOKEN"]
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          SKIP_LABEL = "skip-ai-review"
+          TRIGGER_LABEL = "ci-green"
+          IGNORED_AUTHORS = frozenset({"dependabot[bot]"})
+          SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+          REQUIRED_CI_CHECKS = frozenset(
+              {
+                  "validate (3.9)",
+                  "validate (3.12)",
+                  "validate (3.15)",
+                  "test-oci-image",
+                  "E2E CLI",
+                  "E2E UPS Single Core",
+                  "E2E UPS Single Auth",
+                  "E2E UPS Multi",
+                  "E2E Redundancy Quorum",
+                  "E2E Redundancy Regression",
+                  "E2E Stats",
+                  "E2E Loopback",
+              }
+          )
+
+
+          def gh_request(method: str, path: str, body=None):
+              url = f"https://api.github.com{path}"
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {TOKEN}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read().decode("utf-8")
+                  return json.loads(raw) if raw else {}
+
+
+          def list_open_prs() -> list:
+              prs = []
+              page = 1
+              while True:
+                  batch = gh_request(
+                      "GET",
+                      f"/repos/{REPO}/pulls?state=open&per_page=100&page={page}",
+                  )
+                  if not batch:
+                      break
+                  prs.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              return prs
+
+
+          def list_check_runs(head_sha: str) -> list:
+              runs = []
+              page = 1
+              while True:
+                  query = urllib.parse.urlencode({"per_page": "100", "page": str(page)})
+                  data = gh_request(
+                      "GET",
+                      f"/repos/{REPO}/commits/{head_sha}/check-runs?{query}",
+                  )
+                  batch = data.get("check_runs", [])
+                  if not batch:
+                      break
+                  runs.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              return runs
+
+
+          def build_ci_green(check_runs: list) -> bool:
+              latest_by_name = {}
+              for run in check_runs:
+                  if (run.get("app") or {}).get("slug") != "github-actions":
+                      continue
+                  name = run.get("name")
+                  if name not in REQUIRED_CI_CHECKS:
+                      continue
+                  prev = latest_by_name.get(name)
+                  if prev is None or run.get("id", 0) > prev.get("id", 0):
+                      latest_by_name[name] = run
+
+              if len(latest_by_name) != len(REQUIRED_CI_CHECKS):
+                  return False
+              return all(
+                  r.get("status") == "completed" and r.get("conclusion") == "success"
+                  for r in latest_by_name.values()
+              )
+
+
+          def latest_coderabbit_run(check_runs: list):
+              runs = [
+                  r
+                  for r in check_runs
+                  if r.get("name") == "CodeRabbit"
+                  and (r.get("app") or {}).get("slug") == "coderabbitai"
+              ]
+              if not runs:
+                  return None
+              runs.sort(key=lambda r: r.get("id", 0))
+              return runs[-1]
+
+
+          def process_pr(pr: dict, check_runs_cache: dict) -> None:
+              num = pr["number"]
+              head_sha = (pr.get("head") or {}).get("sha", "")
+              if not SHA_RE.match(head_sha):
+                  return
+              if pr.get("draft"):
+                  print(f"PR #{num}: draft; skipping.")
+                  return
+              author = (pr.get("user") or {}).get("login", "")
+              if author in IGNORED_AUTHORS:
+                  print(f"PR #{num}: ignored author {author}; skipping.")
+                  return
+              labels = {lbl.get("name") for lbl in pr.get("labels", [])}
+              if SKIP_LABEL in labels:
+                  print(f"PR #{num}: has {SKIP_LABEL}; skipping.")
+                  return
+              if TRIGGER_LABEL in labels:
+                  print(f"PR #{num}: already has {TRIGGER_LABEL}; skipping.")
+                  return
+
+              if head_sha not in check_runs_cache:
+                  check_runs_cache[head_sha] = list_check_runs(head_sha)
+              check_runs = check_runs_cache[head_sha]
+
+              cr_run = latest_coderabbit_run(check_runs)
+              if cr_run is not None:
+                  if cr_run.get("status") != "completed":
+                      print(f"PR #{num}: CodeRabbit already in progress on {head_sha[:7]}.")
+                      return
+                  if cr_run.get("conclusion") not in ("skipped", "neutral"):
+                      print(
+                          f"PR #{num}: CodeRabbit already finished ({cr_run.get('conclusion')}) on {head_sha[:7]}."
+                      )
+                      return
+
+              if not build_ci_green(check_runs):
+                  print(f"PR #{num}: build/test CI not yet all green on {head_sha[:7]}.")
+                  return
+
+              gh_request(
+                  "POST",
+                  f"/repos/{REPO}/issues/{num}/labels",
+                  {"labels": [TRIGGER_LABEL]},
+              )
+              print(f"PR #{num}: added {TRIGGER_LABEL} on {head_sha[:7]} to trigger CodeRabbit.")
+
+
+          check_runs_cache = {}
+          failures = []
+          for pr in list_open_prs():
+              try:
+                  process_pr(pr, check_runs_cache)
+              except Exception as exc:
+                  failures.append((pr.get("number"), exc))
+                  print(
+                      f"::error::Failed to evaluate auto-trigger for PR #{pr.get('number')}: {exc}",
+                      file=sys.stderr,
+                  )
+
+          if failures:
+              sys.exit(1)
+          PY

@@ -1,21 +1,29 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 # CodeRabbit configuration.
 # Docs: https://docs.coderabbit.ai/configuration/auto-review
 #
-# We disable per-commit auto-review so failed CI runs and WIP pushes do not
-# waste CodeRabbit's OSS rate-limit budget. Push commits early so the GitHub
-# Actions E2E suite gates work-in-progress; once all commits are in AND
-# build/test CI checks are green (everything except `coderabbit-gate`), manually
-# trigger the review by posting:
+# CodeRabbit is gated on the CI-managed `ci-green` label so failed CI runs and
+# WIP pushes do not waste CodeRabbit's OSS rate-limit budget:
+#   - New PRs and pushes without `ci-green` are skipped automatically.
+#   - Once all 12 required build/test CI checks pass on a non-draft PR,
+#     `.github/workflows/coderabbit-auto-trigger.yml` (and `coderabbit-gate.yml`
+#     on ready_for_review / waiver removal) applies `ci-green`, which triggers
+#     CodeRabbit automatically with zero manual comments and zero PAT secrets.
+#   - `coderabbit-gate.yml` removes `ci-green` as soon as CodeRabbit starts or
+#     finishes reviewing (and on new pushes before CI is green), and flips the
+#     required `coderabbit-gate` commit status to `success` once CodeRabbit
+#     completes (or when `skip-ai-review` is applied).
 #
-#     @coderabbitai full review
-#
-# in a PR comment. Merging to `main` is gated by `.github/workflows/coderabbit-gate.yml`
-# (`coderabbit-gate` required status check), which rejects CodeRabbit's
-# "skipped" status unless the PR carries the `skip-ai-review` label.
-#
-# See AGENTS.md "Code review workflow" for the full policy and the
-# corresponding Pullfrog invocation flow.
+# Manual `@coderabbitai full review` still works anytime as an override.
+# See AGENTS.md "Code review workflow" for the full policy.
 
 reviews:
   auto_review:
-    enabled: false
+    enabled: true
+    auto_incremental_review: false
+    drafts: false
+    labels:
+      - "ci-green"
+      - "!skip-ai-review"
+    ignore_usernames:
+      - "dependabot[bot]"
