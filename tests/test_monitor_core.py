@@ -5725,6 +5725,7 @@ class TestLifecycleNotificationSuppression:
             )
             monitor._emit_lifecycle_startup_notification()
             monitor._start_stats()
+            monitor._stop_event.set()
             monitor._stop_stats()
 
             monitor._send_notification.assert_not_called()
@@ -5744,6 +5745,8 @@ class TestLifecycleNotificationSuppression:
             ).fetchone()
             assert ev == ("DAEMON_START", 0)
         finally:
+            monitor._stop_event.set()
+            monitor._stop_stats()
             store.close()
 
     @pytest.mark.unit
