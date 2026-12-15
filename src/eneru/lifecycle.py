@@ -499,24 +499,26 @@ def evaluate_recovered_suppression(
 
     Returns ``(breakthrough, count)``:
     - ``breakthrough=False`` for recoveries 1..``limit - 1`` within
-      ``window_secs`` (keep suppressing, updated ledger persisted to
-      ``meta.recovered_suppressed_timestamps``).
-    - ``breakthrough=True`` when the ``limit``-th recovery lands within
-      ``window_secs`` (bypass suppression, reset ledger to ``[]`` so the
-      next breakthrough requires another ``limit`` recoveries).
-
-    Degrades gracefully when ``store`` is ``None`` or disconnected:
-    returns ``(False, 1)``.
+      ``window_secs`` when the ledger commit succeeds (keep suppressing,
+      updated ledger persisted to ``meta.recovered_suppressed_timestamps``).
+    - ``breakthrough=True, count >= limit`` when the ``limit``-th recovery
+      lands within ``window_secs`` (bypass suppression, reset ledger to
+      ``[]`` so the next breakthrough requires another ``limit`` recoveries).
+    - ``breakthrough=True, count == 0`` (fail safe) when ``store`` is
+      unavailable, reading the ledger raises, or ``set_meta`` returns
+      ``False`` / raises: without a reliable ledger the 5-in-24h cap cannot
+      be guaranteed, so we bypass suppression and warn instead of muting
+      indefinitely.
     """
     now = int(now_ts if now_ts is not None else time.time())
     if store is None or getattr(store, "_conn", None) is None:
-        return (False, 1)
+        return (True, 0)
 
     cutoff = now - int(window_secs)
     try:
         raw = store.get_meta(RECOVERED_SUPPRESS_META_KEY)
     except Exception:
-        return (False, 1)
+        return (True, 0)
 
     timestamps: List[int] = []
     if raw:
@@ -540,9 +542,11 @@ def evaluate_recovered_suppression(
     breakthrough = count >= int(limit)
     next_payload = "[]" if breakthrough else json.dumps(timestamps)
     try:
-        store.set_meta(RECOVERED_SUPPRESS_META_KEY, next_payload)
+        committed = store.set_meta(RECOVERED_SUPPRESS_META_KEY, next_payload)
     except Exception:
-        pass
+        committed = False
+    if committed is False and not breakthrough:
+        return (True, 0)
     return (breakthrough, count)
 
 
@@ -551,7 +555,13 @@ def format_recovered_breakthrough(
     count: int,
     window_secs: int = RECOVERED_SUPPRESS_WINDOW_SECS,
 ) -> str:
-    """Append the rolling-window breakthrough warning to a Recovered body."""
+    """Append the rolling-window breakthrough (or ledger-error) warning to a
+    Recovered body."""
+    if count <= 0:
+        return (
+            f"{body}\n"
+            "⚠️  Suppression bypassed: could not update the 24h recovery ledger."
+        )
     hours = max(1, int(window_secs) // 3600)
     return (
         f"{body}\n"

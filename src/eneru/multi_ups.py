@@ -212,17 +212,20 @@ class MultiUPSCoordinator:
         # of "📦  Upgraded vX → vY" (caught in pre-push review).
         last_seen = self._read_last_seen_version_from_first_group(stats_dir)
 
+        startup_now = int(time.time())
         body, notify_type = classify_startup(
             current_version=__version__,
             shutdown_marker=shutdown_marker,
             upgrade_marker=upgrade_marker,
             last_seen_version=last_seen,
+            now_ts=startup_now,
         )
         startup_event_type = classify_event_type(
             current_version=__version__,
             shutdown_marker=shutdown_marker,
             upgrade_marker=upgrade_marker,
             last_seen_version=last_seen,
+            now_ts=startup_now,
         )
         suppressed_events = expand_suppressed_events(
             getattr(self.config.notifications, "suppress", None)
@@ -230,15 +233,23 @@ class MultiUPSCoordinator:
         is_suppressed = startup_event_type in suppressed_events
         recovered_breakthrough = False
         if is_suppressed and startup_event_type == EVENT_TYPE_DAEMON_RECOVERED:
-            recovered_breakthrough, count = self._evaluate_recovered_suppression(stats_dir)
+            recovered_breakthrough, count = self._evaluate_recovered_suppression(
+                stats_dir, now_ts=startup_now,
+            )
             if recovered_breakthrough:
                 is_suppressed = False
                 body = format_recovered_breakthrough(body, count)
                 notify_type = "warning"
-                self._log(
-                    f"⚠️  DAEMON_RECOVERED suppression bypassed "
-                    f"({count} power-loss recoveries within 24h)"
-                )
+                if count > 0:
+                    self._log(
+                        f"⚠️  DAEMON_RECOVERED suppression bypassed "
+                        f"({count} power-loss recoveries within 24h)"
+                    )
+                else:
+                    self._log(
+                        "⚠️  DAEMON_RECOVERED suppression bypassed "
+                        "(could not update 24h recovery ledger)"
+                    )
         will_notify = not is_suppressed
         self._coordinator_startup_event = (startup_event_type, body, will_notify)
         # v5.2.1: sweep each per-UPS store for any pending lifecycle row
@@ -426,23 +437,25 @@ class MultiUPSCoordinator:
             except Exception:
                 pass
 
-    def _evaluate_recovered_suppression(self, stats_dir: Path):
+    def _evaluate_recovered_suppression(
+        self, stats_dir: Path, *, now_ts: Optional[int] = None,
+    ):
         """Update the rolling 24h ``DAEMON_RECOVERED`` counter in the first
         group's stats DB before any monitor opens its writer connection."""
         if not self.config.ups_groups:
-            return (False, 1)
+            return (True, 0)
         first = self.config.ups_groups[0]
         db_path = stats_dir / f"{sanitize_name(first.ups.name)}.db"
         store = StatsStore(db_path)
         try:
             store.open()
-            return evaluate_recovered_suppression(store)
+            return evaluate_recovered_suppression(store, now_ts=now_ts)
         except (sqlite3.Error, OSError) as e:
             self._log(
                 f"⚠️  Could not update DAEMON_RECOVERED suppression ledger "
                 f"in {db_path.name}: {e}"
             )
-            return (False, 1)
+            return (True, 0)
         finally:
             try:
                 store.close()
@@ -1531,11 +1544,11 @@ class MultiUPSCoordinator:
                 # registered means worker.send() returned None and the
                 # row never landed in SQLite. Ship eagerly via Apprise
                 # so the lifecycle stop isn't silently lost.
-                stop_notification_dispatched = True
                 try:
                     worker._send_via_apprise_bounded(
                         body, notify_type,
                     )
+                    stop_notification_dispatched = True
                 except Exception:
                     pass
 

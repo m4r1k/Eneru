@@ -791,12 +791,14 @@ class TestRecoveredSuppressionRollingWindow:
 
     @pytest.mark.unit
     def test_degrades_gracefully_without_store_or_with_corrupt_meta(self, tmp_path):
-        assert evaluate_recovered_suppression(None, now_ts=1000) == (False, 1)
+        # Missing/closed store fails safe so suppression cannot silently mask
+        # repeated recoveries when the ledger is unreachable.
+        assert evaluate_recovered_suppression(None, now_ts=1000) == (True, 0)
 
         class _ClosedStore:
             _conn = None
 
-        assert evaluate_recovered_suppression(_ClosedStore(), now_ts=1000) == (False, 1)
+        assert evaluate_recovered_suppression(_ClosedStore(), now_ts=1000) == (True, 0)
 
         s = self._store(tmp_path)
         try:
@@ -823,16 +825,16 @@ class TestRecoveredSuppressionRollingWindow:
             s.close()
 
     @pytest.mark.unit
-    def test_swallows_meta_read_and_write_errors(self):
+    def test_fails_safe_on_meta_read_or_write_failures(self):
         class _BadReadStore:
             _conn = object()
 
             def get_meta(self, _key):
                 raise RuntimeError("db locked")
 
-        assert evaluate_recovered_suppression(_BadReadStore(), now_ts=1000) == (False, 1)
+        assert evaluate_recovered_suppression(_BadReadStore(), now_ts=1000) == (True, 0)
 
-        class _BadWriteStore:
+        class _BadWriteRaiseStore:
             _conn = object()
 
             def get_meta(self, _key):
@@ -841,7 +843,37 @@ class TestRecoveredSuppressionRollingWindow:
             def set_meta(self, _key, _val):
                 raise RuntimeError("readonly")
 
-        assert evaluate_recovered_suppression(_BadWriteStore(), now_ts=1000) == (False, 1)
+        assert evaluate_recovered_suppression(
+            _BadWriteRaiseStore(), now_ts=1000,
+        ) == (True, 0)
+
+        class _BadWriteFalseStore:
+            _conn = object()
+
+            def get_meta(self, _key):
+                return "[]"
+
+            def set_meta(self, _key, _val):
+                return False
+
+        assert evaluate_recovered_suppression(
+            _BadWriteFalseStore(), now_ts=1000,
+        ) == (True, 0)
+
+        # If the 5th recovery already reached the threshold and reset fails,
+        # keep reporting the 5-recovery breakthrough count.
+        class _FifthWriteFalseStore:
+            _conn = object()
+
+            def get_meta(self, _key):
+                return json.dumps([900, 920, 940, 960])
+
+            def set_meta(self, _key, _val):
+                return False
+
+        assert evaluate_recovered_suppression(
+            _FifthWriteFalseStore(), now_ts=1000,
+        ) == (True, 5)
 
     @pytest.mark.unit
     def test_format_recovered_breakthrough_and_stop_constant(self):
@@ -849,6 +881,9 @@ class TestRecoveredSuppressionRollingWindow:
         msg = format_recovered_breakthrough("📊  **Eneru Recovered**", 5)
         assert "📊  **Eneru Recovered**" in msg
         assert "5 power-loss recoveries within 24h" in msg
+
+        err_msg = format_recovered_breakthrough("📊  **Eneru Recovered**", 0)
+        assert "could not update the 24h recovery ledger" in err_msg
 
     @pytest.mark.unit
     def test_lifecycle_notification_category_separates_alerts_from_routine(self):

@@ -695,12 +695,14 @@ class UPSGroupMonitor(
         stats_dir = Path(self.config.statistics.db_directory)
         shutdown_marker = read_shutdown_marker(stats_dir)
         upgrade_marker = read_upgrade_marker(stats_dir)
+        startup_now = int(time.time())
 
         body, notify_type = classify_startup(
             current_version=__version__,
             shutdown_marker=shutdown_marker,
             upgrade_marker=upgrade_marker,
             last_seen_version=last_seen,
+            now_ts=startup_now,
         )
 
         # Mirror the classification into the stats events table so the
@@ -714,6 +716,7 @@ class UPSGroupMonitor(
             shutdown_marker=shutdown_marker,
             upgrade_marker=upgrade_marker,
             last_seen_version=last_seen,
+            now_ts=startup_now,
         )
 
         # Issue #147: honor `notifications.suppress` for routine daemon
@@ -730,7 +733,9 @@ class UPSGroupMonitor(
         recovered_breakthrough_count = 0
         if is_suppressed and event_type == EVENT_TYPE_DAEMON_RECOVERED:
             recovered_breakthrough, recovered_breakthrough_count = (
-                evaluate_recovered_suppression(self._stats_store)
+                evaluate_recovered_suppression(
+                    self._stats_store, now_ts=startup_now,
+                )
             )
             if recovered_breakthrough:
                 is_suppressed = False
@@ -823,10 +828,16 @@ class UPSGroupMonitor(
                 body, recovered_breakthrough_count,
             )
             notify_type = self.config.NOTIFY_WARNING
-            self._log_message(
-                f"⚠️  DAEMON_RECOVERED suppression bypassed "
-                f"({recovered_breakthrough_count} power-loss recoveries within 24h)"
-            )
+            if recovered_breakthrough_count > 0:
+                self._log_message(
+                    f"⚠️  DAEMON_RECOVERED suppression bypassed "
+                    f"({recovered_breakthrough_count} power-loss recoveries within 24h)"
+                )
+            else:
+                self._log_message(
+                    "⚠️  DAEMON_RECOVERED suppression bypassed "
+                    "(could not update 24h recovery ledger)"
+                )
 
         # Markers consumed — drop them now so a crash on the next line
         # doesn't replay this classification on the start after that.

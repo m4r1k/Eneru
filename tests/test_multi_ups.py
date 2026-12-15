@@ -4124,7 +4124,7 @@ class TestCoordinatorLifecycleSuppression:
         coord = self._make_coord(tmp_path, ["DAEMON_RECOVERED"])
         coord._log = MagicMock()
         coord.config.ups_groups = []
-        assert coord._evaluate_recovered_suppression(tmp_path) == (False, 1)
+        assert coord._evaluate_recovered_suppression(tmp_path) == (True, 0)
 
         coord2 = self._make_coord(tmp_path, ["DAEMON_RECOVERED"])
         coord2._log = MagicMock()
@@ -4132,8 +4132,59 @@ class TestCoordinatorLifecycleSuppression:
         bad_store.open.side_effect = sqlite3.OperationalError("disk full")
         bad_store.close.side_effect = sqlite3.OperationalError("close err")
         with patch("eneru.multi_ups.StatsStore", return_value=bad_store):
-            assert coord2._evaluate_recovered_suppression(tmp_path) == (False, 1)
+            assert coord2._evaluate_recovered_suppression(tmp_path) == (True, 0)
         coord2._log.assert_called_once()
+
+    @pytest.mark.unit
+    def test_initialize_recovered_ledger_failure_sends_warning_and_shares_timestamp(
+        self, tmp_path,
+    ):
+        from eneru.lifecycle import (
+            REASON_SEQUENCE_COMPLETE,
+            REASON_SIGNAL,
+            write_shutdown_marker,
+        )
+        from eneru.version import __version__
+
+        # 1) Ledger failure in coordinator mode fails safe with warning alert
+        write_shutdown_marker(
+            tmp_path, version=__version__, reason=REASON_SEQUENCE_COMPLETE,
+            shutdown_at=1000,
+        )
+        coord = self._make_coord(tmp_path, ["DAEMON_RECOVERED"])
+        fake_worker = MagicMock()
+        fake_worker.start.return_value = True
+        fake_worker.get_service_count.return_value = 1
+
+        with patch("eneru.multi_ups.APPRISE_AVAILABLE", True), \
+             patch("eneru.multi_ups.NotificationWorker", return_value=fake_worker), \
+             patch("eneru.multi_ups.signal.signal"), \
+             patch.object(coord, "_evaluate_recovered_suppression", return_value=(True, 0)):
+            coord._initialize()
+
+        fake_worker.send.assert_called_once()
+        kwargs = fake_worker.send.call_args.kwargs
+        assert kwargs["notify_type"] == "warning"
+        assert kwargs["category"] == "lifecycle_alert"
+        assert "could not update the 24h recovery ledger" in kwargs["body"]
+
+        # 2) Shared timestamp prevents 29s->30s split between classifiers
+        sub = tmp_path / "ts"
+        sub.mkdir()
+        write_shutdown_marker(
+            sub, version=__version__, reason=REASON_SIGNAL, shutdown_at=1000,
+        )
+        coord2 = self._make_coord(sub, ["DAEMON_RESTARTED"])
+        fake_worker2 = MagicMock()
+        fake_worker2.start.return_value = True
+        fake_worker2.get_service_count.return_value = 1
+        ticks = iter([1029.9, 1030.1, 1030.2])
+        with patch("eneru.multi_ups.APPRISE_AVAILABLE", True), \
+             patch("eneru.multi_ups.NotificationWorker", return_value=fake_worker2), \
+             patch("eneru.multi_ups.signal.signal"), \
+             patch("eneru.multi_ups.time.time", side_effect=lambda: next(ticks)):
+            coord2._initialize()
+        fake_worker2.send.assert_not_called()
 
     @pytest.mark.unit
     def test_handle_signal_suppresses_stop_and_keeps_marker(self, tmp_path):
@@ -4302,5 +4353,42 @@ class TestCoordinatorLifecycleSuppression:
                 "WHERE event_type='DAEMON_STOP'"
             ).fetchone()
             assert ev == ("DAEMON_STOP", expected_sent), case
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_handle_signal_eager_fallback_failure_records_not_sent(self, tmp_path):
+        """Pullfrog note: if eager Apprise fallback raises, DAEMON_STOP records
+        notification_sent=0 rather than falsely claiming handoff."""
+        from eneru.stats import StatsStore
+
+        coord = self._make_coord(tmp_path, [])
+        coord._log = MagicMock()
+        db_path = tmp_path / "ups1.db"
+        store = StatsStore(db_path)
+        store.open()
+        mon = MagicMock()
+        mon._stats_store = store
+        mon._stop_stats = store.close
+        coord._monitors = [mon]
+
+        worker = MagicMock()
+        worker._stores_lock = threading.Lock()
+        worker._stores = []  # triggers eager fallback branch
+        worker.send.return_value = None
+        worker._send_via_apprise_bounded.side_effect = RuntimeError("thread fail")
+        coord._notification_worker = worker
+
+        with pytest.raises(SystemExit) as exc:
+            coord._handle_signal(signal.SIGTERM, None)
+        assert exc.value.code == 0
+
+        store.open()
+        try:
+            ev = store._conn.execute(
+                "SELECT event_type, notification_sent FROM events "
+                "WHERE event_type='DAEMON_STOP'"
+            ).fetchone()
+            assert ev == ("DAEMON_STOP", 0)
         finally:
             store.close()

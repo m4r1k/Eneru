@@ -6119,3 +6119,68 @@ class TestLifecycleNotificationSuppression:
             assert pr == 1
         finally:
             store.close()
+
+    @pytest.mark.unit
+    def test_recovered_ledger_write_failure_fails_safe_with_warning(self, tmp_path):
+        """CodeRabbit review: if set_meta returns False while tracking muted
+        DAEMON_RECOVERED, bypass suppression and send a distinct warning."""
+        from eneru.lifecycle import (
+            REASON_SEQUENCE_COMPLETE,
+            RECOVERED_SUPPRESS_META_KEY,
+            write_shutdown_marker,
+        )
+        from eneru.version import __version__
+
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_RECOVERED"])
+        try:
+            store.set_meta("last_seen_version", __version__)
+            write_shutdown_marker(
+                tmp_path, version=__version__, reason=REASON_SEQUENCE_COMPLETE,
+                shutdown_at=int(time.time()) - 5,
+            )
+            orig_set_meta = store.set_meta
+
+            def _fail_ledger(key, val):
+                if key == RECOVERED_SUPPRESS_META_KEY:
+                    return False
+                return orig_set_meta(key, val)
+
+            with patch.object(store, "set_meta", side_effect=_fail_ledger):
+                monitor._emit_lifecycle_startup_notification()
+
+            monitor._send_notification.assert_called_once()
+            sent_body, sent_type = monitor._send_notification.call_args.args
+            assert "could not update the 24h recovery ledger" in sent_body
+            assert sent_type == monitor.config.NOTIFY_WARNING
+            assert (
+                monitor._send_notification.call_args.kwargs["category"]
+                == "lifecycle_alert"
+            )
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_startup_classifiers_share_one_timestamp_across_30s_boundary(
+        self, tmp_path,
+    ):
+        """CodeRabbit review: both classify_startup and classify_event_type
+        receive one captured startup timestamp so a 29s->30s tick cannot
+        produce a Restarted body classified as DAEMON_START."""
+        from eneru.lifecycle import REASON_SIGNAL, write_shutdown_marker
+        from eneru.version import __version__
+
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_RESTARTED"])
+        try:
+            store.set_meta("last_seen_version", __version__)
+            write_shutdown_marker(
+                tmp_path, version=__version__, reason=REASON_SIGNAL,
+                shutdown_at=1000,
+            )
+            # First time.time() is 1029 (<30s -> DAEMON_RESTARTED), second would
+            # be 1030 (>=30s -> DAEMON_START) if called twice.
+            ticks = iter([1029.9, 1030.1, 1030.2])
+            with patch("eneru.monitor.time.time", side_effect=lambda: next(ticks)):
+                monitor._emit_lifecycle_startup_notification()
+            monitor._send_notification.assert_not_called()
+        finally:
+            store.close()
