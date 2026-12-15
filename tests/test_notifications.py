@@ -1908,3 +1908,117 @@ def test_worker_loop_survives_iteration_crash():
 
     # It ran again after the crash -> the worker did NOT die on the exception.
     assert len(calls) >= 2
+
+
+class TestNotificationWorkerDefensiveCoverage:
+    """Deterministic unit coverage for defensive branches in NotificationWorker
+    (keeps src/eneru/notifications.py well above the 95% per-file coverage bar)."""
+
+    @pytest.mark.unit
+    def test_warn_routes_through_logger_and_falls_back_to_print(
+        self, notification_config, capsys,
+    ):
+        logger = MagicMock()
+        worker = NotificationWorker(notification_config, logger=logger)
+        worker._warn("structured warning")
+        logger.log.assert_called_once_with("structured warning")
+        assert capsys.readouterr().out == ""
+
+        # If logger.log raises, _warn falls back to print() without raising.
+        logger.log.side_effect = RuntimeError("log file full")
+        worker._warn("fallback warning")
+        assert "fallback warning" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_handoff_to_self_is_noop_and_post_handoff_send_forwards(
+        self, notification_config,
+    ):
+        old = NotificationWorker(notification_config)
+        new = NotificationWorker(notification_config)
+        old._initialized = True
+        new._initialized = True
+        old._memory_buffer.append(("keep", "info", "general", 100, None))
+
+        # Self-handoff leaves the buffer untouched.
+        old.handoff_memory_buffer_to(old)
+        assert len(old._memory_buffer) == 1
+
+        # Handing off to replacement forwards both existing and subsequent
+        # store-less sends to the replacement worker.
+        old.handoff_memory_buffer_to(new)
+        assert old._memory_buffer == []
+        assert old.send("after handoff", "warning", "general") is None
+        bodies = [entry[0] for entry in new._memory_buffer]
+        assert bodies == ["keep", "after handoff"]
+
+    @pytest.mark.unit
+    def test_zero_max_pending_skips_backlog_cap_on_send_and_register(
+        self, notification_config,
+    ):
+        notification_config.notifications.max_pending = 0
+        worker = NotificationWorker(notification_config)
+        worker._initialized = True
+        assert worker.send("buffered", "info", "general") is None
+
+        store = MagicMock()
+        store.enqueue_notification.return_value = 1
+        worker.register_store(store)
+        assert worker.send("direct", "info", "general") == 1
+        store.cap_pending_notifications.assert_not_called()
+
+    @pytest.mark.unit
+    def test_finalize_delivered_claims_drops_non_delivering_rows(
+        self, notification_config,
+    ):
+        worker = NotificationWorker(notification_config)
+        store = MagicMock()
+        store.mark_notification_sent.return_value = False
+
+        # Row already moved to 'cancelled' -> dropped from uncommitted claims.
+        store.read_notification.return_value = (1, "body", "cancelled", 0)
+        worker._delivered_uncommitted[("/db", 1)] = (store, 1)
+        worker._finalize_delivered_claims()
+        assert ("/db", 1) not in worker._delivered_uncommitted
+
+        # Row still 'delivering' -> retained for a later retry.
+        store.read_notification.return_value = (2, "body", "delivering", 1)
+        worker._delivered_uncommitted[("/db", 2)] = (store, 2)
+        worker._finalize_delivered_claims()
+        assert ("/db", 2) in worker._delivered_uncommitted
+
+    @pytest.mark.unit
+    def test_deliver_memory_buffer_direct_stops_if_buffer_emptied_mid_loop(
+        self, notification_config,
+    ):
+        worker = NotificationWorker(notification_config)
+        worker._stores.append(MagicMock())
+        worker._memory_buffer = [
+            ("msg1", "info", "general", 100, None),
+            ("msg2", "info", "general", 101, None),
+        ]
+
+        def _send_and_clear(_body, _ntype):
+            # Simulate a concurrent reload handoff draining the remaining buffer.
+            worker._memory_buffer.clear()
+            return True
+
+        with patch.object(worker, "_send_via_apprise", side_effect=_send_and_clear) as m:
+            worker._deliver_memory_buffer_direct()
+        m.assert_called_once_with("msg1", "info")
+
+    @pytest.mark.unit
+    @patch("eneru.notifications.APPRISE_AVAILABLE", True)
+    @patch("eneru.notifications.apprise")
+    def test_send_via_apprise_omits_title_when_not_configured(
+        self, mock_apprise, notification_config,
+    ):
+        notification_config.notifications.title = None
+        instance = MagicMock()
+        instance.notify.return_value = True
+        worker = NotificationWorker(notification_config)
+        worker._apprise_instance = instance
+
+        assert worker._send_via_apprise("hello", "info") is True
+        kwargs = instance.notify.call_args.kwargs
+        assert kwargs["body"] == "hello"
+        assert "title" not in kwargs
