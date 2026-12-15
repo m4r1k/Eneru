@@ -1,18 +1,19 @@
 # CodeRabbit configuration.
 # Docs: https://docs.coderabbit.ai/configuration/auto-review
 #
-# We disable per-commit auto-review to stay inside CodeRabbit's free
-# tier (one review per 45 minutes). Push commits early so the GitHub
-# Actions E2E suite gates work-in-progress; once all commits are in
-# AND CI is fully green, manually trigger the review by posting:
+# We disable per-commit auto-review so failed CI runs and WIP pushes do not
+# waste CodeRabbit's OSS rate-limit budget. Push commits early so the GitHub
+# Actions E2E suite gates work-in-progress; once all commits are in AND CI is
+# fully green, manually trigger the review by posting:
 #
 #     @coderabbitai full review
 #
-# in a PR comment. This batches one focused review per PR instead of
-# burning the quota on every intermediate commit.
+# in a PR comment. Merging to `main` is gated by `.github/workflows/coderabbit-gate.yml`
+# (`coderabbit-gate` required status check), which rejects CodeRabbit's
+# "skipped" status unless the PR carries the `skip-ai-review` label.
 #
-# See CLAUDE.md "Code review workflow" for the full policy and the
-# corresponding cubic.dev manual-invocation flow.
+# See AGENTS.md "Code review workflow" for the full policy and the
+# corresponding Pullfrog invocation flow.
 
 reviews:
   auto_review:

@@ -108,7 +108,7 @@ This repo deliberately keeps individual source files on the smaller side (the v5
 
 `main` is protected. All changes go through feature branches and pull requests.
 
-**Branch protection on `main`:** required checks = `validate` (reduced PR matrix `3.9`, `3.12`, `3.15`; all three required) + `test-oci-image` (aggregates parallel native AMD64 and ARM64 builds, config/native-dependency/metadata checks, and the Podman smoke) + **8** parallel E2E matrix jobs (`E2E CLI`, `E2E UPS Single Core`, `E2E UPS Single Auth`, `E2E UPS Multi`, `E2E Redundancy Quorum`, `E2E Redundancy Regression`, `E2E Stats`, `E2E Loopback`). Strict mode (branch up-to-date with main), enforce admins, no force pushes, 0 required reviewers (CI-gated), branches auto-delete after merge.
+**Branch protection on `main`:** required checks = `validate` (reduced PR matrix `3.9`, `3.12`, `3.15`; all three required) + `test-oci-image` (aggregates parallel native AMD64 and ARM64 builds, config/native-dependency/metadata checks, and the Podman smoke) + **8** parallel E2E matrix jobs (`E2E CLI`, `E2E UPS Single Core`, `E2E UPS Single Auth`, `E2E UPS Multi`, `E2E Redundancy Quorum`, `E2E Redundancy Regression`, `E2E Stats`, `E2E Loopback`) + `coderabbit-gate` (verifies CodeRabbit completed a real review on the head commit, or the PR carries the `skip-ai-review` label). Strict mode (branch up-to-date with main), enforce admins, no force pushes, 0 required reviewers (CI-gated), branches auto-delete after merge.
 
 **Workflow:**
 ```text
@@ -160,16 +160,16 @@ Full mechanics: `docs/maintenance.md` ("Release mechanics").
 
 ## Code review workflow (manual AI invocation)
 
-Three layers of AI review, all **manually invoked** (free-tier quotas: CodeRabbit one review/45 min, cubic.dev 40/month; per-commit auto-review burns quota on noisy intermediate diffs while the E2E suite already gates every push):
+Three layers of AI review, all **manually invoked** so failing CI and intermediate WIP pushes do not waste review quota while the E2E suite already gates every push:
 
 1. **Pre-push:** spawn the `agent-skills:code-reviewer` skill as a SUBAGENT via the `Agent` tool (fresh context = independent opinion — a same-session review defends its own choices; findings come back P0-P3, triage before pushing). Record the reviewer's exact model identifier and reasoning level in the review audit trail when the runtime exposes them; never guess missing metadata.
 2. **After CI is green** (never before), post in PR comments:
-   `@coderabbitai full review` and `@cubic-dev-ai review this pull request`
-3. Triage findings, push fixes (CI re-runs), re-trigger AI review only if substantive new code was added. Merge when both GitHub-side reviewers + branch protection are satisfied.
+   `@coderabbitai full review` and `@pullfrog review`
+3. Triage findings, push fixes (CI re-runs), re-trigger AI review only if substantive new code was added. Merge when both GitHub-side reviewers + branch protection (`coderabbit-gate` included) are satisfied.
 
-**Skip all three for trivial PRs** (docs-only, version bumps + changelog promotion, typo fixes, pure dependency upgrades) — the CI gates are sufficient; save the quota.
+**Skip all three for trivial PRs** (docs-only, version bumps + changelog promotion, typo fixes, minor `dependabot[bot]` bumps) — apply the **`skip-ai-review`** label on the PR so `coderabbit-gate` passes without burning quota; the CI gates are sufficient.
 
-**Configuration:** CodeRabbit auto-review is off via `.coderabbit.yaml`; cubic.dev auto-review is off in its dashboard (per-repo setting). Accidentally triggered auto-reviews are harmless — close and re-trigger manually after CI is green.
+**Configuration:** CodeRabbit auto-review is off via `.coderabbit.yaml` (free OSS tier, separate per-repo rate limits). Because GitHub treats CodeRabbit's `"skipped"` check run as passing, `.github/workflows/coderabbit-gate.yml` enforces the real gate via the required `coderabbit-gate` commit status (stays `pending` until CodeRabbit finishes with `success` on the head SHA, or `skip-ai-review` is applied). Pullfrog runs in GitHub Actions via `.github/workflows/pullfrog.yml` (authenticated via `pullfrog auth codex`); review settings live in the Pullfrog console. Accidentally triggered auto-reviews are harmless — wait for CI to go green and re-trigger manually if needed.
 
 ## Changelog
 

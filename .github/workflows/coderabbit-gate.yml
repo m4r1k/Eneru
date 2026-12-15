@@ -1,0 +1,217 @@
+# Enforces that CodeRabbit actually reviewed a PR's head commit before merge.
+#
+# Why this exists: .coderabbit.yaml sets `auto_review.enabled: false` so failed
+# CI runs do not waste CodeRabbit quota. With auto-review off, CodeRabbit posts
+# a completed check run with conclusion "skipped" on every push, and GitHub
+# treats "skipped" as PASSING for required status checks.
+#
+# This workflow posts a `coderabbit-gate` commit status on the PR head SHA that
+# stays `pending` (blocking merge) until either:
+#   1. CodeRabbit completes a real review (`conclusion == "success"`), or
+#   2. A maintainer applies the `skip-ai-review` label (e.g. minor Dependabot
+#      bumps, docs-only edits, or release-cut commits).
+#
+# Security: `pull_request_target` is used only so fork and Dependabot PRs can
+# receive a commit status. This workflow never checks out PR code or executes
+# anything from the PR branch.
+name: CodeRabbit Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  check_run:
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number to re-evaluate (blank = all open PRs)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  statuses: write
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: coderabbit-gate-${{ github.event.pull_request.head.sha || github.event.check_run.head_sha || inputs.pr_number || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    name: Evaluate CodeRabbit gate
+    runs-on: ubuntu-latest
+    # GitHub Actions does not support filtering `on: check_run` by check name,
+    # so filter at the job level (non-CodeRabbit runs skip in 0s at zero cost).
+    if: >-
+      github.event_name != 'check_run' ||
+      (github.event.check_run.name == 'CodeRabbit' &&
+       github.event.check_run.app.slug == 'coderabbitai')
+    steps:
+      - name: Evaluate CodeRabbit status and post commit status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number || '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+          from collections import defaultdict
+
+          TOKEN = os.environ["GH_TOKEN"]
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          EVENT_NAME = os.environ["EVENT_NAME"]
+          HEAD_SHA = os.environ.get("HEAD_SHA", "").strip()
+          PR_NUMBER = os.environ.get("PR_NUMBER", "").strip()
+          RUN_URL = os.environ["RUN_URL"]
+          SKIP_LABEL = "skip-ai-review"
+          STATUS_CONTEXT = "coderabbit-gate"
+          SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+          def gh_request(method: str, path: str, body=None):
+              url = f"https://api.github.com{path}"
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {TOKEN}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+
+          def list_open_prs() -> list:
+              prs = []
+              page = 1
+              while True:
+                  batch = gh_request(
+                      "GET",
+                      f"/repos/{REPO}/pulls?state=open&per_page=100&page={page}",
+                  )
+                  if not batch:
+                      break
+                  prs.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              return prs
+
+
+          def resolve_targets() -> list:
+              if EVENT_NAME == "workflow_dispatch":
+                  if PR_NUMBER:
+                      if not PR_NUMBER.isdigit():
+                          print(f"Invalid pr_number: {PR_NUMBER!r}", file=sys.stderr)
+                          sys.exit(1)
+                      pr = gh_request("GET", f"/repos/{REPO}/pulls/{PR_NUMBER}")
+                      if pr.get("state") != "open":
+                          print(f"PR #{PR_NUMBER} is not open; nothing to update.")
+                          return []
+                      return [(pr["head"]["sha"], [pr])]
+                  grouped = defaultdict(list)
+                  for pr in list_open_prs():
+                      grouped[pr["head"]["sha"]].append(pr)
+                  return list(grouped.items())
+
+              if not SHA_RE.match(HEAD_SHA):
+                  print(f"Invalid HEAD_SHA: {HEAD_SHA!r}", file=sys.stderr)
+                  sys.exit(1)
+
+              if EVENT_NAME == "pull_request_target":
+                  if not PR_NUMBER.isdigit():
+                      print(f"Invalid PR_NUMBER: {PR_NUMBER!r}", file=sys.stderr)
+                      sys.exit(1)
+                  pr = gh_request("GET", f"/repos/{REPO}/pulls/{PR_NUMBER}")
+                  if pr.get("state") != "open" or pr.get("head", {}).get("sha") != HEAD_SHA:
+                      print(f"PR #{PR_NUMBER} moved past {HEAD_SHA} or closed; skipping.")
+                      return []
+                  return [(HEAD_SHA, [pr])]
+
+              # check_run event: match against live open PRs (reliable for fork & bot PRs).
+              matching = [
+                  pr for pr in list_open_prs() if pr.get("head", {}).get("sha") == HEAD_SHA
+              ]
+              if not matching:
+                  print(f"No open PR has head SHA {HEAD_SHA}; nothing to update.")
+                  return []
+              return [(HEAD_SHA, matching)]
+
+
+          def latest_coderabbit_run(head_sha: str):
+              query = urllib.parse.urlencode({"check_name": "CodeRabbit", "per_page": "100"})
+              data = gh_request(
+                  "GET",
+                  f"/repos/{REPO}/commits/{head_sha}/check-runs?{query}",
+              )
+              runs = [
+                  r
+                  for r in data.get("check_runs", [])
+                  if (r.get("app") or {}).get("slug") == "coderabbitai"
+              ]
+              if not runs:
+                  return None
+              runs.sort(key=lambda r: r.get("id", 0))
+              return runs[-1]
+
+
+          def evaluate_and_post(head_sha: str, prs: list) -> None:
+              if not SHA_RE.match(head_sha):
+                  print(f"Skipping invalid SHA: {head_sha!r}", file=sys.stderr)
+                  return
+
+              all_skipped = all(
+                  any(lbl.get("name") == SKIP_LABEL for lbl in pr.get("labels", []))
+                  for pr in prs
+              )
+              run = latest_coderabbit_run(head_sha)
+              target_url = (
+                  (run or {}).get("html_url")
+                  or (run or {}).get("details_url")
+                  or RUN_URL
+              )
+
+              if all_skipped:
+                  state = "success"
+                  description = f"Bypassed via {SKIP_LABEL} label"
+              elif run is None:
+                  state = "pending"
+                  description = f"Waiting for @coderabbitai full review (or {SKIP_LABEL} label)"
+              elif run.get("status") != "completed":
+                  state = "pending"
+                  description = "CodeRabbit review in progress"
+              elif run.get("conclusion") == "success":
+                  state = "success"
+                  description = "CodeRabbit review completed"
+              elif run.get("conclusion") in ("skipped", "neutral"):
+                  state = "pending"
+                  description = f"Waiting for @coderabbitai full review (or {SKIP_LABEL} label)"
+              else:
+                  conclusion = run.get("conclusion") or "unknown"
+                  state = "failure"
+                  description = f"CodeRabbit review did not succeed ({conclusion})"
+
+              payload = {
+                  "state": state,
+                  "context": STATUS_CONTEXT,
+                  "description": description[:140],
+                  "target_url": target_url,
+              }
+              gh_request("POST", f"/repos/{REPO}/statuses/{head_sha}", payload)
+              pr_nums = ", ".join(f"#{pr['number']}" for pr in prs)
+              print(f"Posted {STATUS_CONTEXT}={state} on {head_sha} ({pr_nums}): {description}")
+
+
+          for sha, target_prs in resolve_targets():
+              evaluate_and_post(sha, target_prs)
+          PY
