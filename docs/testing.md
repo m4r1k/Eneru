@@ -58,7 +58,7 @@ loss and model changes.
 - **Round 2.** A second, fresh set of reviewers checks every fix against its own
   cited scenario, looks for bugs the fixes introduced, and hunts with lenses
   earlier rounds did not use.
-- **Outside checks.** The GitHub-side AI reviewers (CodeRabbit, cubic) run over
+- **Outside checks.** The GitHub-side AI reviewers (CodeRabbit, Pullfrog) run over
   the combined change set after CI is green. The maintainer also cuts mains power
   on a real installation before tagging.
 
@@ -91,10 +91,12 @@ were fixed (one had only ever passed because the daemon crashed).
 | Validate | `.github/workflows/validate.yml` | Unit tests, coverage, example config validation |
 | Integration | `.github/workflows/integration.yml` | Wheel install, `.deb`, `.rpm`, and package layout |
 | E2E Tests | `.github/workflows/e2e.yml` | Real NUT/SSH/Docker behavior across grouped scenarios |
+| CodeRabbit Gate | `.github/workflows/coderabbit-gate.yml` | Requires a completed CodeRabbit review on head SHA (or `skip-ai-review` label) |
+| Pullfrog | `.github/workflows/pullfrog.yml` | On-demand agentic PR reviews via GitHub Actions |
 | Release | `.github/workflows/release.yml` | Release package build |
 | PyPI | `.github/workflows/pypi.yml` | PyPI publish from release tags |
 
-The protected `main` branch requires the `3.9`, `3.12` and `3.15` validate jobs plus the eight E2E matrix jobs.
+The protected `main` branch requires the `3.9`, `3.12` and `3.15` validate jobs, `test-oci-image`, the eight E2E matrix jobs, and `coderabbit-gate`.
 
 ## Local test environment
 

@@ -537,7 +537,7 @@ for _ in $(seq 1 30); do
      curl -fsS http://127.0.0.1:9193/api/v1/ups \
       > /tmp/test63-status.json 2>/dev/null && \
      python3 - /tmp/test63-power1.json /tmp/test63-power2.json \
-       /tmp/test63-status.json <<'PY'
+       /tmp/test63-status.json 2>/tmp/test63-power.err <<'PY'
 import json
 import sys
 
@@ -567,6 +567,7 @@ PY
 done
 if [ "$POWER_SEEN" != true ]; then
   echo "FAIL: per-UPS energy overrides or redundancy telemetry were not published"
+  cat /tmp/test63-power.err 2>/dev/null || true
   cat /tmp/test63-power1.json /tmp/test63-power2.json \
     /tmp/test63-status.json 2>/dev/null || true
   exit 1
@@ -589,7 +590,7 @@ for _ in $(seq 1 60); do
   if curl -fsS \
       http://127.0.0.1:9193/api/v1/redundancy-groups/rack-1-dual-psu/shutdown-progress \
       > /tmp/test63-progress.json 2>/dev/null && \
-      python3 - /tmp/test63-progress.json <<'PY'
+      python3 - /tmp/test63-progress.json 2>/tmp/test63-progress.err <<'PY'
 import json
 import sys
 
@@ -617,7 +618,7 @@ PY
 done
 if [ "$PROGRESS_SEEN" != true ]; then
   echo "FAIL: redundancy shutdown progress was never published"
-  cat /tmp/test63-progress.json 2>/dev/null || true
+  cat /tmp/test63-progress.err /tmp/test63-progress.json 2>/dev/null || true
   tail -60 /tmp/test63.log
   exit 1
 fi
