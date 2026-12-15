@@ -149,6 +149,15 @@ jobs:
               return runs[-1]
 
 
+          def remove_label(pr_number: int, label: str) -> None:
+              encoded = urllib.parse.quote(label, safe="")
+              try:
+                  gh_request("DELETE", f"/repos/{REPO}/issues/{pr_number}/labels/{encoded}")
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+
+
           def process_pr(pr: dict, check_runs_cache: dict) -> None:
               num = pr["number"]
               head_sha = (pr.get("head") or {}).get("sha", "")
@@ -207,6 +216,21 @@ jobs:
                   f"/repos/{REPO}/issues/{num}/labels",
                   {"labels": [TRIGGER_LABEL]},
               )
+              # Re-check after POST: GitHub's label API has no head-SHA precondition,
+              # so immediately revert `ci-green` if a concurrent push moved the head.
+              after = gh_request("GET", f"/repos/{REPO}/pulls/{num}")
+              after_labels = {lbl.get("name") for lbl in after.get("labels", [])}
+              if (
+                  after.get("state") != "open"
+                  or after.get("draft")
+                  or (after.get("head") or {}).get("sha") != head_sha
+                  or SKIP_LABEL in after_labels
+              ):
+                  remove_label(num, TRIGGER_LABEL)
+                  print(
+                      f"PR #{num}: head/state changed during label write; removed {TRIGGER_LABEL}."
+                  )
+                  return
               print(f"PR #{num}: added {TRIGGER_LABEL} on {head_sha[:7]} to trigger CodeRabbit.")
 
 

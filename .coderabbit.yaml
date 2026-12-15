@@ -14,6 +14,8 @@
 #     required `coderabbit-gate` commit status to `success` once CodeRabbit
 #     completes (or when `skip-ai-review` is applied).
 #
+# Note: `ci-green` is a best-effort quota optimization (GitHub PR labels are
+# not SHA-atomic); `coderabbit-gate` enforces the strict per-SHA merge gate.
 # Manual `@coderabbitai full review` still works anytime as an override.
 # See AGENTS.md "Code review workflow" for the full policy.
 
@@ -21,6 +23,7 @@ reviews:
   auto_review:
     enabled: true
     auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
     drafts: false
     labels:
       - "ci-green"

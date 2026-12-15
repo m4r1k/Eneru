@@ -306,7 +306,20 @@ jobs:
                           and TRIGGER_LABEL not in fresh_labels
                       ):
                           add_label(num, TRIGGER_LABEL)
-                          print(f"PR #{num}: added {TRIGGER_LABEL} on {head_sha[:7]}.")
+                          after = gh_request("GET", f"/repos/{REPO}/pulls/{num}")
+                          after_labels = {lbl.get("name") for lbl in after.get("labels", [])}
+                          if (
+                              after.get("state") != "open"
+                              or after.get("draft")
+                              or (after.get("head") or {}).get("sha") != head_sha
+                              or SKIP_LABEL in after_labels
+                          ):
+                              remove_label(num, TRIGGER_LABEL)
+                              print(
+                                  f"PR #{num}: head/state changed during label write; removed {TRIGGER_LABEL}."
+                              )
+                          else:
+                              print(f"PR #{num}: added {TRIGGER_LABEL} on {head_sha[:7]}.")
                   elif not eligible and has_trigger:
                       remove_label(num, TRIGGER_LABEL)
                       print(f"PR #{num}: removed {TRIGGER_LABEL} on {head_sha[:7]}.")
