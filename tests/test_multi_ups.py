@@ -4111,6 +4111,7 @@ class TestCoordinatorLifecycleSuppression:
                 fake_worker.send.assert_called_once()
                 kwargs = fake_worker.send.call_args.kwargs
                 assert kwargs["notify_type"] == "warning"
+                assert kwargs["category"] == "lifecycle_alert"
                 assert "5 power-loss recoveries within 24h" in kwargs["body"]
                 assert coord._coordinator_startup_event[2] is True
 
@@ -4193,3 +4194,90 @@ class TestCoordinatorLifecycleSuppression:
         coord._run_monitor(crashing_monitor, coord.config.ups_groups[0])
         fake_worker.send.assert_called_once()
         assert "Monitor Crashed" in fake_worker.send.call_args.args[0]
+        assert fake_worker.send.call_args.kwargs["category"] == "lifecycle_alert"
+
+    @pytest.mark.unit
+    def test_coordinator_restart_sweep_preserves_pending_breakthrough_alert(
+        self, tmp_path,
+    ):
+        """Pullfrog P1 regression (multi-UPS): pending ``lifecycle_alert`` rows
+        survive coordinator restart sweeps while routine ``lifecycle`` rows are
+        still superseded."""
+        from eneru.lifecycle import (
+            NOTIFICATION_CATEGORY_LIFECYCLE,
+            NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
+        )
+        from eneru.stats import StatsStore
+        from eneru.status import sanitize_name
+
+        coord = self._make_coord(tmp_path, ["DAEMON_LIFECYCLE"])
+        first_db = tmp_path / f"{sanitize_name(coord.config.ups_groups[0].ups.name)}.db"
+        store = StatsStore(first_db)
+        store.open()
+        bt_id = store.enqueue_notification(
+            body="📊  **Eneru Recovered**\n⚠️  Suppression bypassed: 5 power-loss recoveries within 24h.",
+            notify_type="warning",
+            category=NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
+            ts=1000,
+        )
+        stop_id = store.enqueue_notification(
+            body="🛑  **Eneru Service Stopped**",
+            notify_type="warning",
+            category=NOTIFICATION_CATEGORY_LIFECYCLE,
+            ts=1010,
+        )
+        store.close()
+
+        coord._cancel_prev_pending_lifecycle_rows(tmp_path)
+
+        store.open()
+        try:
+            bt_row = store._conn.execute(
+                "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                (bt_id,),
+            ).fetchone()
+            stop_row = store._conn.execute(
+                "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                (stop_id,),
+            ).fetchone()
+            assert bt_row == ("pending", None)
+            assert stop_row == ("cancelled", "superseded")
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("suppress,expected_sent", [
+        (["DAEMON_LIFECYCLE"], 0),
+        ([], 1),
+    ])
+    def test_handle_signal_logs_daemon_stop_event_in_per_monitor_stores(
+        self, tmp_path, suppress, expected_sent,
+    ):
+        """Pullfrog review: multi-UPS graceful stop mirrors DAEMON_STOP into
+        each monitor's SQLite events table with accurate notification_sent."""
+        from eneru.stats import StatsStore
+
+        coord = self._make_coord(tmp_path, suppress)
+        coord._log = MagicMock()
+        db_path = tmp_path / "ups1.db"
+        store = StatsStore(db_path)
+        store.open()
+        mon = MagicMock()
+        mon._stats_store = store
+        mon._stop_stats = store.close
+        coord._monitors = [mon]
+        coord._notification_worker = None
+
+        with pytest.raises(SystemExit) as exc:
+            coord._handle_signal(signal.SIGTERM, None)
+        assert exc.value.code == 0
+
+        store.open()
+        try:
+            ev = store._conn.execute(
+                "SELECT event_type, notification_sent FROM events "
+                "WHERE event_type='DAEMON_STOP'"
+            ).fetchone()
+            assert ev == ("DAEMON_STOP", expected_sent)
+        finally:
+            store.close()

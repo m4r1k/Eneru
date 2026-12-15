@@ -36,6 +36,7 @@ from eneru.lifecycle import (
     EVENT_TYPE_DAEMON_RECOVERED,
     EVENT_TYPE_DAEMON_START,
     EVENT_TYPE_DAEMON_STOP,
+    NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
     REASON_FATAL,
     REASON_SEQUENCE_COMPLETE,
     REASON_SIGNAL,
@@ -46,6 +47,7 @@ from eneru.lifecycle import (
     delete_upgrade_marker,
     evaluate_recovered_suppression,
     format_recovered_breakthrough,
+    lifecycle_notification_category,
     poweroff_command_parts,
     read_shutdown_marker,
     read_upgrade_marker,
@@ -443,7 +445,7 @@ class UPSGroupMonitor(
             self._send_notification(
                 f"❌  **FATAL ERROR**\nError: {e}",
                 self.config.NOTIFY_FAILURE,
-                category="lifecycle",
+                category=NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
             )
             # Slice 3: tag this exit so the next start emits
             # "🚀  Restarted (last instance exited fatally)" rather than
@@ -805,7 +807,7 @@ class UPSGroupMonitor(
                 )
             except Exception:
                 pass  # never mask a startup notification on a stats hiccup
-            if will_notify:
+            if will_notify and event_type == EVENT_TYPE_DAEMON_RECOVERED:
                 coalesced_body = coalesce_recovered_with_prev_shutdown(
                     self._stats_store,
                     downtime_secs=downtime,
@@ -832,7 +834,10 @@ class UPSGroupMonitor(
         delete_upgrade_marker(stats_dir)
 
         if will_notify:
-            self._send_notification(body, notify_type, category="lifecycle")
+            notif_category = lifecycle_notification_category(
+                event_type, recovered_breakthrough=recovered_breakthrough,
+            )
+            self._send_notification(body, notify_type, category=notif_category)
         else:
             self._log_message(
                 f"ℹ️  Lifecycle notification suppressed ({event_type})."

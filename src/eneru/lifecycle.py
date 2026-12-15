@@ -331,6 +331,15 @@ EVENT_TYPE_DAEMON_AFTER_CRASH = "DAEMON_AFTER_CRASH"
 EVENT_TYPE_DAEMON_START = "DAEMON_START"
 EVENT_TYPE_DAEMON_STOP = "DAEMON_STOP"
 
+# Notification queue categories for daemon lifecycle messages.
+# Routine lifecycle notices (Started, Stopped, Restarted, Upgraded, normal
+# Recovered) use ``lifecycle`` so a quick restart can supersede a prior
+# pending "Service Stopped" row. Safety-critical alerts (5th-in-24h
+# breakthrough warnings, crash/fatal restarts, FATAL ERROR, Monitor Crashed)
+# use ``lifecycle_alert`` so a subsequent restart sweep can NEVER discard them.
+NOTIFICATION_CATEGORY_LIFECYCLE = "lifecycle"
+NOTIFICATION_CATEGORY_LIFECYCLE_ALERT = "lifecycle_alert"
+
 # Rolling-window safeguard for suppressed DAEMON_RECOVERED notifications.
 # ELI5: muting an occasional power-loss recovery is fine, like silencing a
 # single chirp after a brief blip. Five power-loss recoveries inside 24 hours
@@ -549,4 +558,23 @@ def format_recovered_breakthrough(
         f"⚠️  Suppression bypassed: {count} power-loss recoveries "
         f"within {hours}h."
     )
+
+
+def lifecycle_notification_category(
+    event_type: str,
+    *,
+    recovered_breakthrough: bool = False,
+) -> str:
+    """Choose the queue category for a startup lifecycle notification.
+
+    Breakthrough warnings and crash/fatal notifications use
+    ``lifecycle_alert`` so a later restart's routine ``lifecycle`` sweep
+    cannot cancel them before delivery.
+    """
+    if recovered_breakthrough or event_type in (
+        EVENT_TYPE_DAEMON_AFTER_CRASH,
+        EVENT_TYPE_DAEMON_RESTARTED_AFTER_FATAL,
+    ):
+        return NOTIFICATION_CATEGORY_LIFECYCLE_ALERT
+    return NOTIFICATION_CATEGORY_LIFECYCLE
 

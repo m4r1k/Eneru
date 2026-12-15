@@ -33,6 +33,7 @@ from eneru.lifecycle import (
     EVENT_TYPE_DAEMON_RECOVERED,
     EVENT_TYPE_DAEMON_START,
     EVENT_TYPE_DAEMON_STOP,
+    NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
     REASON_SEQUENCE_COMPLETE,
     REASON_SIGNAL,
     classify_event_type,
@@ -41,6 +42,7 @@ from eneru.lifecycle import (
     delete_upgrade_marker,
     evaluate_recovered_suppression,
     format_recovered_breakthrough,
+    lifecycle_notification_category,
     poweroff_command_parts,
     read_shutdown_marker,
     read_upgrade_marker,
@@ -226,9 +228,10 @@ class MultiUPSCoordinator:
             getattr(self.config.notifications, "suppress", None)
         )
         is_suppressed = startup_event_type in suppressed_events
+        recovered_breakthrough = False
         if is_suppressed and startup_event_type == EVENT_TYPE_DAEMON_RECOVERED:
-            breakthrough, count = self._evaluate_recovered_suppression(stats_dir)
-            if breakthrough:
+            recovered_breakthrough, count = self._evaluate_recovered_suppression(stats_dir)
+            if recovered_breakthrough:
                 is_suppressed = False
                 body = format_recovered_breakthrough(body, count)
                 notify_type = "warning"
@@ -256,8 +259,12 @@ class MultiUPSCoordinator:
 
         worker = self._notification_worker
         if worker and will_notify:
+            notif_category = lifecycle_notification_category(
+                startup_event_type,
+                recovered_breakthrough=recovered_breakthrough,
+            )
             worker.send(
-                body=body, notify_type=notify_type, category="lifecycle",
+                body=body, notify_type=notify_type, category=notif_category,
             )
         elif not will_notify:
             self._log(
@@ -680,7 +687,7 @@ class MultiUPSCoordinator:
                 worker.send(
                     f"❌  **Monitor Crashed:** {label}\nError: {e}",
                     "failure",
-                    category="lifecycle",
+                    category=NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
                     store=store,
                 )
 
@@ -1529,19 +1536,30 @@ class MultiUPSCoordinator:
                 except Exception:
                     pass
 
-        # Per-monitor threads normally close their own StatsStore in their
-        # cleanup path. Do it again here after notification drain/scheduling so a
-        # stuck monitor thread cannot leave SQLite handles open at coordinator
-        # exit.
+        # Mirror DAEMON_STOP into each per-UPS events table (symmetric with
+        # single-UPS _cleanup_and_exit and matching the notification_sent=0
+        # audit contract when DAEMON_STOP is muted), then close each StatsStore
+        # after notification drain/scheduling so a stuck monitor thread cannot
+        # leave SQLite handles open at coordinator exit.
         for monitor in self._monitors:
             try:
+                store = getattr(monitor, "_stats_store", None)
+                if store is not None and getattr(store, "_conn", None) is not None:
+                    detail = (
+                        f"Eneru v{__version__} stopped by signal (SIGTERM/SIGINT)"
+                    )
+                    if stop_suppressed:
+                        store.log_event(
+                            EVENT_TYPE_DAEMON_STOP, detail,
+                            notification_sent=False,
+                        )
+                    else:
+                        store.log_event(EVENT_TYPE_DAEMON_STOP, detail)
                 stop_stats = getattr(monitor, "_stop_stats", None)
                 if callable(stop_stats):
                     stop_stats()
-                else:
-                    store = getattr(monitor, "_stats_store", None)
-                    if store is not None:
-                        store.close()
+                elif store is not None:
+                    store.close()
             except Exception as exc:
                 self._log(
                     "⚠️  Failed to close monitor stats during coordinator "

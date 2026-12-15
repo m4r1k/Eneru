@@ -5911,6 +5911,10 @@ class TestLifecycleNotificationSuppression:
             assert "5 power-loss recoveries within 24h" in sent_body
             assert "Battery critical #5" in sent_body
             assert sent_type == monitor.config.NOTIFY_WARNING
+            assert (
+                monitor._send_notification.call_args.kwargs["category"]
+                == "lifecycle_alert"
+            )
 
             # The 5th outage's shutdown row was folded into the breakthrough alert,
             # while earlier outages' pending rows remain untouched.
@@ -6013,5 +6017,105 @@ class TestLifecycleNotificationSuppression:
             monitor._coordinator_startup_event = ("DAEMON_START", "started", False)
             monitor._emit_lifecycle_startup_notification()
             assert monitor._daemon_start_notification_sent is False
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_breakthrough_warning_survives_next_restart_sweep(self, tmp_path):
+        """Pullfrog P1 regression: a pending 5th-recovery breakthrough warning
+        is queued under ``lifecycle_alert``, so the next restart's pre-worker
+        and startup ``lifecycle`` sweeps leave it deliverable while still
+        superseding a routine pending ``Service Stopped`` row."""
+        from eneru.lifecycle import (
+            NOTIFICATION_CATEGORY_LIFECYCLE,
+            NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
+            REASON_SIGNAL,
+            write_shutdown_marker,
+        )
+        from eneru.version import __version__
+
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_LIFECYCLE"])
+        try:
+            store.set_meta("last_seen_version", __version__)
+            now = int(time.time())
+            breakthrough_id = store.enqueue_notification(
+                body=(
+                    "📊  **Eneru Recovered**\n"
+                    "⚠️  Suppression bypassed: 5 power-loss recoveries within 24h."
+                ),
+                notify_type="warning",
+                category=NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
+                ts=now - 20,
+            )
+            routine_stop_id = store.enqueue_notification(
+                body="🛑  **Eneru Service Stopped**",
+                notify_type="warning",
+                category=NOTIFICATION_CATEGORY_LIFECYCLE,
+                ts=now - 5,
+            )
+            write_shutdown_marker(
+                tmp_path, version=__version__, reason=REASON_SIGNAL,
+                shutdown_at=now - 5,
+            )
+
+            # Simulate the next daemon boot: pre-worker sweep + startup classifier.
+            monitor.config.notifications.enabled = False
+            monitor._initialize_notifications()
+            monitor._emit_lifecycle_startup_notification()
+
+            bt_row = store._conn.execute(
+                "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                (breakthrough_id,),
+            ).fetchone()
+            stop_row = store._conn.execute(
+                "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                (routine_stop_id,),
+            ).fetchone()
+            assert bt_row == ("pending", None)
+            assert stop_row == ("cancelled", "superseded")
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_upgrade_after_power_loss_does_not_coalesce_shutdown_rows(self, tmp_path):
+        """Pullfrog review: an upgrade alongside a ``sequence_complete`` marker
+        classifies as ``DAEMON_UPGRADED``; it must still stamp POWER_RESTORED
+        but must NOT overwrite the upgrade message or cancel pending shutdown rows."""
+        from eneru.lifecycle import REASON_SEQUENCE_COMPLETE, write_shutdown_marker
+
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_RECOVERED"])
+        try:
+            now = int(time.time())
+            store.set_meta("last_seen_version", "6.2.3")
+            shutdown_id = store.enqueue_notification(
+                body=(
+                    "🚨  **EMERGENCY SHUTDOWN INITIATED!**\n"
+                    "Reason: Battery critical\nExecuting."
+                ),
+                notify_type="failure",
+                category="shutdown",
+                ts=now - 10,
+            )
+            write_shutdown_marker(
+                tmp_path, version="6.2.3", reason=REASON_SEQUENCE_COMPLETE,
+                shutdown_at=now - 5,
+            )
+            monitor._emit_lifecycle_startup_notification()
+
+            monitor._send_notification.assert_called_once()
+            sent_body = monitor._send_notification.call_args.args[0]
+            assert "Upgraded" in sent_body
+            assert "Recovered" not in sent_body
+
+            # Pending shutdown row stayed pending; POWER_RESTORED still logged.
+            row = store._conn.execute(
+                "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                (shutdown_id,),
+            ).fetchone()
+            assert row == ("pending", None)
+            pr = store._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type='POWER_RESTORED'"
+            ).fetchone()[0]
+            assert pr == 1
         finally:
             store.close()

@@ -25,6 +25,8 @@ from eneru.lifecycle import (
     EVENT_TYPE_DAEMON_START,
     EVENT_TYPE_DAEMON_STOP,
     EVENT_TYPE_DAEMON_UPGRADED,
+    NOTIFICATION_CATEGORY_LIFECYCLE,
+    NOTIFICATION_CATEGORY_LIFECYCLE_ALERT,
     REASON_FATAL,
     REASON_SEQUENCE_COMPLETE,
     REASON_SIGNAL,
@@ -41,6 +43,7 @@ from eneru.lifecycle import (
     delete_upgrade_marker,
     evaluate_recovered_suppression,
     format_recovered_breakthrough,
+    lifecycle_notification_category,
     poweroff_command_parts,
     read_shutdown_marker,
     read_upgrade_marker,
@@ -846,3 +849,21 @@ class TestRecoveredSuppressionRollingWindow:
         msg = format_recovered_breakthrough("📊  **Eneru Recovered**", 5)
         assert "📊  **Eneru Recovered**" in msg
         assert "5 power-loss recoveries within 24h" in msg
+
+    @pytest.mark.unit
+    def test_lifecycle_notification_category_separates_alerts_from_routine(self):
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_START
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_RECOVERED, recovered_breakthrough=False,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_RECOVERED, recovered_breakthrough=True,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE_ALERT
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_AFTER_CRASH,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE_ALERT
+        assert lifecycle_notification_category(
+            EVENT_TYPE_DAEMON_RESTARTED_AFTER_FATAL,
+        ) == NOTIFICATION_CATEGORY_LIFECYCLE_ALERT

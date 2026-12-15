@@ -861,11 +861,16 @@ fi
 echo "PASS (75b): DAEMON_RESTARTED muted with notification_sent=0"
 
 # --- Run 3: suppressed DAEMON_RECOVERED (1st in 24h) preserves pending shutdown row ---
+# Seed an older decoy `general` row ahead of the `shutdown` row so the
+# worker blocks on the decoy's 1s connect timeout while startup runs and
+# the `shutdown` row is guaranteed to be `status='pending'` when
+# `_emit_lifecycle_startup_notification` evaluates coalescing.
 NOW=$(date +%s)
 printf '{"shutdown_at": %s, "version": "%s", "reason": "sequence_complete"}\n' "$((NOW - 5))" "$VER" > "$MARKER"
 sqlite3 "$DB" \
   "INSERT INTO notifications (ts, body, notify_type, category, status, attempts) \
-   VALUES ($((NOW - 8)), 'EMERGENCY SHUTDOWN INITIATED!\nReason: E2E battery critical', 'failure', 'shutdown', 'pending', 0);"
+   VALUES ($((NOW - 100)), 'E2E worker busy decoy', 'info', 'general', 'pending', 0), \
+          ($((NOW - 8)), 'EMERGENCY SHUTDOWN INITIATED!\nReason: E2E battery critical', 'failure', 'shutdown', 'pending', 0);"
 
 eneru run --config "$CFG" > /tmp/test75-run3.log 2>&1 &
 ENERU_PID=$!
@@ -878,7 +883,7 @@ wait_for_sql_ge "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START';" 3
 kill -TERM $ENERU_PID 2>/dev/null || true
 wait $ENERU_PID 2>/dev/null || true
 
-lifecycle_rows=$(sqlite3 "$DB" "SELECT COUNT(*) FROM notifications WHERE category='lifecycle';")
+lifecycle_rows=$(sqlite3 "$DB" "SELECT COUNT(*) FROM notifications WHERE category IN ('lifecycle', 'lifecycle_alert');")
 rec_muted=$(sqlite3 "$DB" "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_RECOVERED' AND notification_sent=0;")
 pr_rows=$(sqlite3 "$DB" "SELECT COUNT(*) FROM events WHERE event_type='POWER_RESTORED';")
 shutdown_preserved=$(sqlite3 "$DB" "SELECT COUNT(*) FROM notifications WHERE category='shutdown' AND status IN ('pending', 'delivering') AND cancel_reason IS NULL;")
@@ -910,18 +915,19 @@ wait $ENERU_PID 2>/dev/null || true
 
 breakthrough_rows=$(sqlite3 "$DB" \
   "SELECT COUNT(*) FROM notifications \
-   WHERE category='lifecycle' AND notify_type='warning' \
+   WHERE category='lifecycle_alert' AND notify_type='warning' \
+     AND status != 'cancelled' AND cancel_reason IS NULL \
      AND body LIKE '%5 power-loss recoveries within 24h%';")
 ledger_after=$(sqlite3 "$DB" "SELECT value FROM meta WHERE key='recovered_suppressed_timestamps';")
 if [ "$breakthrough_rows" != "1" ] || [ "$ledger_after" != "[]" ]; then
   echo "FAIL (75d): breakthrough_rows=$breakthrough_rows ledger_after='$ledger_after'"
-  sqlite3 "$DB" "SELECT id, category, notify_type, status, substr(body,1,120) FROM notifications;"
+  sqlite3 "$DB" "SELECT id, category, notify_type, status, cancel_reason, substr(body,1,120) FROM notifications;"
   cat /tmp/test75-run4.log
   exit 1
 fi
 echo "PASS (75d): 5th DAEMON_RECOVERED within 24h broke through as warning and reset ledger"
 
-# --- Run 5: DAEMON_AFTER_CRASH is never suppressed ---
+# --- Run 5: DAEMON_AFTER_CRASH is never suppressed AND prior breakthrough survives restart ---
 rm -f "$MARKER"
 eneru run --config "$CFG" > /tmp/test75-run5.log 2>&1 &
 ENERU_PID=$!
@@ -934,12 +940,18 @@ wait_for_sql_ge "SELECT COUNT(*) FROM events WHERE event_type='DAEMON_START';" 5
 kill -TERM $ENERU_PID 2>/dev/null || true
 wait $ENERU_PID 2>/dev/null || true
 
+breakthrough_survived=$(sqlite3 "$DB" \
+  "SELECT COUNT(*) FROM notifications \
+   WHERE category='lifecycle_alert' AND notify_type='warning' \
+     AND status != 'cancelled' AND cancel_reason IS NULL \
+     AND body LIKE '%5 power-loss recoveries within 24h%';")
 crash_rows=$(sqlite3 "$DB" \
   "SELECT COUNT(*) FROM notifications \
-   WHERE category='lifecycle' AND body LIKE '%after crash%';")
-if [ "$crash_rows" != "1" ]; then
-  echo "FAIL (75e): expected 1 DAEMON_AFTER_CRASH notification row, got $crash_rows"
-  sqlite3 "$DB" "SELECT id, category, notify_type, status, substr(body,1,120) FROM notifications;"
+   WHERE category='lifecycle_alert' AND status != 'cancelled' \
+     AND body LIKE '%after crash%';")
+if [ "$breakthrough_survived" != "1" ] || [ "$crash_rows" != "1" ]; then
+  echo "FAIL (75e): breakthrough_survived=$breakthrough_survived crash_rows=$crash_rows"
+  sqlite3 "$DB" "SELECT id, category, notify_type, status, cancel_reason, substr(body,1,120) FROM notifications;"
   cat /tmp/test75-run5.log
   exit 1
 fi
