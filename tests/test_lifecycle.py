@@ -860,8 +860,8 @@ class TestRecoveredSuppressionRollingWindow:
             _BadWriteFalseStore(), now_ts=1000,
         ) == (True, 0)
 
-        # If the 5th recovery already reached the threshold and reset fails,
-        # keep reporting the 5-recovery breakthrough count.
+        # If the 5th recovery's ledger reset also fails, report tracking
+        # failure (True, 0) so the operator knows the ledger did not reset.
         class _FifthWriteFalseStore:
             _conn = object()
 
@@ -873,7 +873,7 @@ class TestRecoveredSuppressionRollingWindow:
 
         assert evaluate_recovered_suppression(
             _FifthWriteFalseStore(), now_ts=1000,
-        ) == (True, 5)
+        ) == (True, 0)
 
     @pytest.mark.unit
     def test_format_recovered_breakthrough_and_stop_constant(self):

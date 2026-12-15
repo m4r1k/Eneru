@@ -545,7 +545,7 @@ def evaluate_recovered_suppression(
         committed = store.set_meta(RECOVERED_SUPPRESS_META_KEY, next_payload)
     except Exception:
         committed = False
-    if committed is False and not breakthrough:
+    if committed is False:
         return (True, 0)
     return (breakthrough, count)
 

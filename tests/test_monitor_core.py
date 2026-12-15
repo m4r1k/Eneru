@@ -6166,7 +6166,12 @@ class TestLifecycleNotificationSuppression:
         """CodeRabbit review: both classify_startup and classify_event_type
         receive one captured startup timestamp so a 29s->30s tick cannot
         produce a Restarted body classified as DAEMON_START."""
-        from eneru.lifecycle import REASON_SIGNAL, write_shutdown_marker
+        from eneru.lifecycle import (
+            REASON_SIGNAL,
+            classify_event_type as real_classify_event_type,
+            classify_startup as real_classify_startup,
+            write_shutdown_marker,
+        )
         from eneru.version import __version__
 
         monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_RESTARTED"])
@@ -6176,11 +6181,21 @@ class TestLifecycleNotificationSuppression:
                 tmp_path, version=__version__, reason=REASON_SIGNAL,
                 shutdown_at=1000,
             )
-            # First time.time() is 1029 (<30s -> DAEMON_RESTARTED), second would
-            # be 1030 (>=30s -> DAEMON_START) if called twice.
-            ticks = iter([1029.9, 1030.1, 1030.2])
-            with patch("eneru.monitor.time.time", side_effect=lambda: next(ticks)):
+            seen_now_ts = []
+
+            def _wrap_startup(**kw):
+                seen_now_ts.append(kw.get("now_ts"))
+                return real_classify_startup(**kw)
+
+            def _wrap_event_type(**kw):
+                seen_now_ts.append(kw.get("now_ts"))
+                return real_classify_event_type(**kw)
+
+            with patch("eneru.monitor.time.time", return_value=1029.9), \
+                 patch("eneru.monitor.classify_startup", side_effect=_wrap_startup), \
+                 patch("eneru.monitor.classify_event_type", side_effect=_wrap_event_type):
                 monitor._emit_lifecycle_startup_notification()
+            assert seen_now_ts == [1029, 1029]
             monitor._send_notification.assert_not_called()
         finally:
             store.close()

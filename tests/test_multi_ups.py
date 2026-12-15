@@ -4169,6 +4169,11 @@ class TestCoordinatorLifecycleSuppression:
         assert "could not update the 24h recovery ledger" in kwargs["body"]
 
         # 2) Shared timestamp prevents 29s->30s split between classifiers
+        from eneru.lifecycle import (
+            classify_event_type as real_classify_event_type,
+            classify_startup as real_classify_startup,
+        )
+
         sub = tmp_path / "ts"
         sub.mkdir()
         write_shutdown_marker(
@@ -4178,12 +4183,24 @@ class TestCoordinatorLifecycleSuppression:
         fake_worker2 = MagicMock()
         fake_worker2.start.return_value = True
         fake_worker2.get_service_count.return_value = 1
-        ticks = iter([1029.9, 1030.1, 1030.2])
+        seen_now_ts = []
+
+        def _wrap_startup(**kw):
+            seen_now_ts.append(kw.get("now_ts"))
+            return real_classify_startup(**kw)
+
+        def _wrap_event_type(**kw):
+            seen_now_ts.append(kw.get("now_ts"))
+            return real_classify_event_type(**kw)
+
         with patch("eneru.multi_ups.APPRISE_AVAILABLE", True), \
              patch("eneru.multi_ups.NotificationWorker", return_value=fake_worker2), \
              patch("eneru.multi_ups.signal.signal"), \
-             patch("eneru.multi_ups.time.time", side_effect=lambda: next(ticks)):
+             patch("eneru.multi_ups.time.time", return_value=1029.9), \
+             patch("eneru.multi_ups.classify_startup", side_effect=_wrap_startup), \
+             patch("eneru.multi_ups.classify_event_type", side_effect=_wrap_event_type):
             coord2._initialize()
+        assert seen_now_ts == [1029, 1029]
         fake_worker2.send.assert_not_called()
 
     @pytest.mark.unit
