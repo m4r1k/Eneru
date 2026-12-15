@@ -984,7 +984,7 @@ for _ in $(seq 1 40); do
   if curl -fsS "$PROGRESS_URL" > /tmp/test64-anon.json 2>/dev/null && \
      curl -fsS -H "Authorization: Bearer $TOKEN" "$PROGRESS_URL" \
        > /tmp/test64-auth.json 2>/dev/null && \
-     python3 - /tmp/test64-anon.json /tmp/test64-auth.json <<'PY'
+     python3 - /tmp/test64-anon.json /tmp/test64-auth.json 2>/tmp/test64-progress.err <<'PY'
 import json
 import sys
 
@@ -1010,7 +1010,7 @@ PY
 done
 if [ "$SEEN" != true ]; then
   echo "FAIL: authenticated remote detail was not published"
-  cat /tmp/test64-anon.json /tmp/test64-auth.json /tmp/test64-daemon.log 2>/dev/null || true
+  cat /tmp/test64-progress.err /tmp/test64-anon.json /tmp/test64-auth.json /tmp/test64-daemon.log 2>/dev/null || true
   exit 1
 fi
 

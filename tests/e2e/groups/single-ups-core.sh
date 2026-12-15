@@ -845,7 +845,7 @@ apply_scenario low-battery
 UPS_PROGRESS_SEEN=false
 for _ in $(seq 1 30); do
   if curl -fsS "$UPS_PROGRESS_URL" > /tmp/test43-progress.json 2>/dev/null && \
-     python3 - /tmp/test43-plan.json /tmp/test43-progress.json <<'PY'
+     python3 - /tmp/test43-plan.json /tmp/test43-progress.json 2>/tmp/test43-progress.err <<'PY'
 import json
 import sys
 
@@ -880,7 +880,7 @@ PY
 done
 if [ "$UPS_PROGRESS_SEEN" != true ]; then
   echo "FAIL: per-UPS terminal shutdown progress was not published"
-  cat /tmp/test43-progress.json /tmp/test43-daemon.log 2>/dev/null || true
+  cat /tmp/test43-progress.err /tmp/test43-progress.json /tmp/test43-daemon.log 2>/dev/null || true
   # Don't leak the low-battery state into the next test in this group.
   kill "$DAEMON_PID" 2>/dev/null || true
   trap - EXIT
