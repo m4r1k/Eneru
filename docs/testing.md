@@ -91,8 +91,9 @@ were fixed (one had only ever passed because the daemon crashed).
 | Validate | `.github/workflows/validate.yml` | Unit tests, coverage, example config validation |
 | Integration | `.github/workflows/integration.yml` | Wheel install, `.deb`, `.rpm`, and package layout |
 | E2E Tests | `.github/workflows/e2e.yml` | Real NUT/SSH/Docker behavior across grouped scenarios |
-| CodeRabbit Gate | `.github/workflows/coderabbit-gate.yml` | Requires a completed CodeRabbit review on head SHA (or `skip-ai-review` label) |
-| Pullfrog | `.github/workflows/pullfrog.yml` | On-demand agentic PR reviews via GitHub Actions |
+| CodeRabbit Gate | `.github/workflows/coderabbit-gate.yml` | Requires a completed CodeRabbit review on head SHA (or `skip-ai-review` label) and manages `ci-green` label hygiene |
+| CodeRabbit Auto-Trigger | `.github/workflows/coderabbit-auto-trigger.yml` | Applies `ci-green` once all 12 required build/test checks pass on non-draft PRs to trigger CodeRabbit |
+| Pullfrog | `.github/workflows/pullfrog.yml` | Agentic PR reviews via GitHub Actions on ready-for-review PRs |
 | Release | `.github/workflows/release.yml` | Release package build |
 | PyPI | `.github/workflows/pypi.yml` | PyPI publish from release tags |
 
