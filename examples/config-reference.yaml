@@ -430,25 +430,34 @@ notifications:
 
   # Per-event-type notification mute. Logs always record these events
   # (and the SQLite events table records them with notification_sent=0
-  # so you can audit what was muted). The list below is examples --
-  # any combination of these names is accepted:
+  # so you can audit what was muted). Any combination of these names
+  # (case-insensitive) is accepted:
   #   POWER_RESTORED, VOLTAGE_NORMALIZED,
   #   AVR_BOOST_ACTIVE, AVR_TRIM_ACTIVE, AVR_INACTIVE,
   #   BYPASS_MODE_INACTIVE, OVERLOAD_RESOLVED, CONNECTION_RESTORED,
   #   VOLTAGE_AUTODETECT_MISMATCH, VOLTAGE_FLAP_SUPPRESSED,
-  #   BATTERY_CHARGE_ANOMALY
+  #   BATTERY_CHARGE_ANOMALY,
+  #   DAEMON_START, DAEMON_STOP, DAEMON_RESTARTED, DAEMON_UPGRADED,
+  #   DAEMON_RECOVERED, or shorthand DAEMON_LIFECYCLE (expands to all
+  #   five routine daemon lifecycle events).
+  # Note: muting DAEMON_RECOVERED is capped at 4 suppressed recoveries
+  # inside a rolling 24h window -- the 5th breaks through as a warning
+  # and resets the window, and pending shutdown rows are never coalesced
+  # away while DAEMON_RECOVERED is muted.
   # Safety-critical events CANNOT be muted by design (the config
   # validator rejects them): OVER_VOLTAGE_DETECTED, BROWNOUT_DETECTED,
   # OVERLOAD_ACTIVE, BYPASS_MODE_ACTIVE, ON_BATTERY, CONNECTION_LOST,
-  # any SHUTDOWN_*. Use `voltage_hysteresis_seconds` to tame transient
-  # voltage flaps; never silence real over-voltage / brownout alerts.
+  # DAEMON_AFTER_CRASH, DAEMON_RESTARTED_AFTER_FATAL, and any SHUTDOWN_*.
+  # Use `voltage_hysteresis_seconds` to tame transient voltage flaps;
+  # never silence real over-voltage, brownout, or crash alerts.
   suppress: []
-  # Example -- mute the chatty AVR cycling events but keep everything
-  # safety-critical:
+  # Example -- mute chatty AVR cycling and routine daemon restarts while
+  # keeping safety-critical power and crash alerts:
   # suppress:
   #   - AVR_BOOST_ACTIVE
   #   - AVR_TRIM_ACTIVE
   #   - AVR_INACTIVE
+  #   - DAEMON_LIFECYCLE
   # ------------------------------------------------------------------
 
   # Notification service URLs

@@ -17,7 +17,8 @@ from typing import Any, Optional, Dict, Tuple, List
 from eneru.version import __version__
 from eneru.config import (
     Config, NOT_LOCAL_SKIP, RemoteServerConfig, SINGLE_UPS_IS_LOCAL_UNSET_WARNING,
-    resolve_energy_config, single_ups_is_local_unset, single_ups_owns_host,
+    expand_suppressed_events, resolve_energy_config, single_ups_is_local_unset,
+    single_ups_owns_host,
 )
 from eneru.state import MonitorState
 from eneru.logger import UPSLogger
@@ -32,7 +33,9 @@ from eneru import reports as reports_mod
 from eneru import nut_control as nutctl
 from eneru.config import NutControlConfig
 from eneru.lifecycle import (
+    EVENT_TYPE_DAEMON_RECOVERED,
     EVENT_TYPE_DAEMON_START,
+    EVENT_TYPE_DAEMON_STOP,
     REASON_FATAL,
     REASON_SEQUENCE_COMPLETE,
     REASON_SIGNAL,
@@ -41,6 +44,8 @@ from eneru.lifecycle import (
     coalesce_recovered_with_prev_shutdown,
     delete_shutdown_marker,
     delete_upgrade_marker,
+    evaluate_recovered_suppression,
+    format_recovered_breakthrough,
     poweroff_command_parts,
     read_shutdown_marker,
     read_upgrade_marker,
@@ -313,6 +318,7 @@ class UPSGroupMonitor(
         # on-disk state never fragment.
         self._poll_target = self.config.ups.name
         self._ups_name_autocorrected = False
+        self._daemon_start_notification_sent: bool = True
 
     def _start_stats(self):
         """Open the per-UPS stats DB (if not already open) and start the
@@ -341,10 +347,17 @@ class UPSGroupMonitor(
             log_prefix=self._log_prefix,
         )
         self._stats_writer.start()
-        self._stats_store.log_event(
-            "DAEMON_START",
-            f"Eneru v{__version__} monitoring {self.config.ups.name}",
-        )
+        if getattr(self, "_daemon_start_notification_sent", True):
+            self._stats_store.log_event(
+                EVENT_TYPE_DAEMON_START,
+                f"Eneru v{__version__} monitoring {self.config.ups.name}",
+            )
+        else:
+            self._stats_store.log_event(
+                EVENT_TYPE_DAEMON_START,
+                f"Eneru v{__version__} monitoring {self.config.ups.name}",
+                notification_sent=False,
+            )
 
     def _stop_stats(self):
         """Flush + close the stats store. Safe to call multiple times."""
@@ -652,12 +665,28 @@ class UPSGroupMonitor(
 
         if self._coordinator_mode:
             event = self._coordinator_startup_event
+            ev_sent = True
+            if event is not None and len(event) > 2:
+                ev_sent = bool(event[2])
             if (event is not None and event[0] != EVENT_TYPE_DAEMON_START
                     and self._stats_store._conn is not None):
                 try:
-                    self._stats_store.log_event(event[0], event[1])
+                    if ev_sent:
+                        self._stats_store.log_event(event[0], event[1])
+                    else:
+                        self._stats_store.log_event(
+                            event[0], event[1], notification_sent=False,
+                        )
                 except Exception:
                     pass  # lifecycle notification must survive a stats hiccup
+            cfg = getattr(self, "config", None)
+            notif_cfg = getattr(cfg, "notifications", None)
+            suppressed = expand_suppressed_events(
+                getattr(notif_cfg, "suppress", None)
+            )
+            self._daemon_start_notification_sent = (
+                ev_sent and (EVENT_TYPE_DAEMON_START not in suppressed)
+            )
             return
 
         from pathlib import Path
@@ -684,10 +713,46 @@ class UPSGroupMonitor(
             upgrade_marker=upgrade_marker,
             last_seen_version=last_seen,
         )
+
+        # Issue #147: honor `notifications.suppress` for routine daemon
+        # lifecycle events (DAEMON_START, DAEMON_RESTARTED, DAEMON_UPGRADED,
+        # DAEMON_RECOVERED, or shorthand DAEMON_LIFECYCLE). Crash/fatal events
+        # are in SAFETY_CRITICAL_EVENTS and stripped by expand_suppressed_events.
+        # DAEMON_RECOVERED has a rolling 24h cap (5 recoveries → break through)
+        # so repeated power-loss shutdown loops can't stay silent.
+        suppressed_events = expand_suppressed_events(
+            getattr(self.config.notifications, "suppress", None)
+        )
+        is_suppressed = event_type in suppressed_events
+        recovered_breakthrough = False
+        recovered_breakthrough_count = 0
+        if is_suppressed and event_type == EVENT_TYPE_DAEMON_RECOVERED:
+            recovered_breakthrough, recovered_breakthrough_count = (
+                evaluate_recovered_suppression(self._stats_store)
+            )
+            if recovered_breakthrough:
+                is_suppressed = False
+        will_notify = not is_suppressed
+
+        self._daemon_start_notification_sent = (
+            will_notify and (EVENT_TYPE_DAEMON_START not in suppressed_events)
+        )
+
         if (event_type != EVENT_TYPE_DAEMON_START
                 and self._stats_store._conn is not None):
+            event_detail = (
+                format_recovered_breakthrough(
+                    body, recovered_breakthrough_count,
+                )
+                if recovered_breakthrough else body
+            )
             try:
-                self._stats_store.log_event(event_type, body)
+                if will_notify:
+                    self._stats_store.log_event(event_type, event_detail)
+                else:
+                    self._stats_store.log_event(
+                        event_type, event_detail, notification_sent=False,
+                    )
             except Exception:
                 pass  # never mask a startup notification on a stats hiccup
 
@@ -705,6 +770,11 @@ class UPSGroupMonitor(
         # shutdown headline + summary into ONE richer message. Saves the
         # user from seeing 3 messages (headline + summary + recovered)
         # for what's really a single power-outage round trip.
+        # Issue #147: when DAEMON_RECOVERED is suppressed, we MUST still
+        # stamp the closing POWER_RESTORED event for the outage band, but
+        # we MUST NOT coalesce — cancelling pending safety-critical shutdown
+        # rows and then dropping the Recovered message would silently swallow
+        # an undelivered emergency shutdown notification.
         if (shutdown_marker
                 and shutdown_marker.get("reason") == REASON_SEQUENCE_COMPLETE
                 and self._stats_store._conn is not None):
@@ -735,22 +805,38 @@ class UPSGroupMonitor(
                 )
             except Exception:
                 pass  # never mask a startup notification on a stats hiccup
-            coalesced_body = coalesce_recovered_with_prev_shutdown(
-                self._stats_store,
-                downtime_secs=downtime,
-                # Bound the coalesce to the current outage so unrelated
-                # older pending shutdown rows aren't cancelled (Cubic P2).
-                shutdown_at=marker_shutdown_at or None,
+            if will_notify:
+                coalesced_body = coalesce_recovered_with_prev_shutdown(
+                    self._stats_store,
+                    downtime_secs=downtime,
+                    # Bound the coalesce to the current outage so unrelated
+                    # older pending shutdown rows aren't cancelled (Cubic P2).
+                    shutdown_at=marker_shutdown_at or None,
+                )
+                if coalesced_body:
+                    body = coalesced_body
+
+        if recovered_breakthrough:
+            body = format_recovered_breakthrough(
+                body, recovered_breakthrough_count,
             )
-            if coalesced_body:
-                body = coalesced_body
+            notify_type = self.config.NOTIFY_WARNING
+            self._log_message(
+                f"⚠️  DAEMON_RECOVERED suppression bypassed "
+                f"({recovered_breakthrough_count} power-loss recoveries within 24h)"
+            )
 
         # Markers consumed — drop them now so a crash on the next line
         # doesn't replay this classification on the start after that.
         delete_shutdown_marker(stats_dir)
         delete_upgrade_marker(stats_dir)
 
-        self._send_notification(body, notify_type, category="lifecycle")
+        if will_notify:
+            self._send_notification(body, notify_type, category="lifecycle")
+        else:
+            self._log_message(
+                f"ℹ️  Lifecycle notification suppressed ({event_type})."
+            )
 
     def _log_enabled_features(self):
         """Log which features are enabled."""
@@ -982,8 +1068,8 @@ class UPSGroupMonitor(
         always_silent = event in ("VOLTAGE_NORMALIZED", "AVR_INACTIVE",
                                    "VOLTAGE_FLAP_SUPPRESSED",
                                    "VOLTAGE_AUTODETECT_MISMATCH")
-        user_suppressed = event in set(
-            getattr(self.config.notifications, "suppress", []) or []
+        user_suppressed = event in expand_suppressed_events(
+            getattr(self.config.notifications, "suppress", None)
         )
 
         will_notify = not (suppress_notification or skipped_during_shutdown
@@ -2269,15 +2355,29 @@ class UPSGroupMonitor(
 
         self._log_message("🛑  Service stopped by signal (SIGTERM/SIGINT). Monitoring is inactive.")
 
+        stop_suppressed = (
+            EVENT_TYPE_DAEMON_STOP
+            in expand_suppressed_events(
+                getattr(self.config.notifications, "suppress", None)
+            )
+        )
+
         # Mirror to the events table so the TUI's --events-only view
         # shows when the daemon was last cleanly stopped (it already
         # logs DAEMON_START on every boot; pairing it with DAEMON_STOP
         # makes the on-off audit trail symmetric).
         try:
-            self._stats_store.log_event(
-                "DAEMON_STOP",
-                f"Eneru v{__version__} stopped by signal (SIGTERM/SIGINT)",
-            )
+            if stop_suppressed:
+                self._stats_store.log_event(
+                    EVENT_TYPE_DAEMON_STOP,
+                    f"Eneru v{__version__} stopped by signal (SIGTERM/SIGINT)",
+                    notification_sent=False,
+                )
+            else:
+                self._stats_store.log_event(
+                    EVENT_TYPE_DAEMON_STOP,
+                    f"Eneru v{__version__} stopped by signal (SIGTERM/SIGINT)",
+                )
         except Exception:
             pass
 
@@ -2288,6 +2388,7 @@ class UPSGroupMonitor(
         # this stop, so suppress the stop entirely — saves a write and
         # avoids the prior-instance "Stopped" leaking through.
         upgrade_in_progress = read_upgrade_marker(stats_dir) is not None
+        skip_stop_notification = upgrade_in_progress or stop_suppressed
 
         # Drain anything ALREADY in the queue (emergency-shutdown summary,
         # voltage events, etc.) BEFORE enqueueing the lifecycle stop —
@@ -2314,9 +2415,13 @@ class UPSGroupMonitor(
             worker.stop()
 
         notif_id = None
-        if not upgrade_in_progress:
+        if not skip_stop_notification:
             notif_id = self._send_notification(
                 body, notify_type, category="lifecycle",
+            )
+        elif stop_suppressed and not upgrade_in_progress:
+            self._log_message(
+                f"ℹ️  Lifecycle notification suppressed ({EVENT_TYPE_DAEMON_STOP})."
             )
 
         # Schedule deferred delivery via systemd-run (or fall back to
@@ -2328,7 +2433,7 @@ class UPSGroupMonitor(
         # and the user sees a single Restarted/Upgraded/Recovered. If
         # no replacement starts (true `systemctl stop`), the timer
         # delivers the stop and the user sees a single Stopped.
-        if not upgrade_in_progress:
+        if not skip_stop_notification:
             if notif_id is not None and self._stats_store._conn is not None:
                 # Normal path: row was enqueued in SQLite, hand off to
                 # the deferred-delivery scheduler.

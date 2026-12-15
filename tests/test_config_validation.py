@@ -734,6 +734,56 @@ class TestNotificationsSuppressValidation:
         errors = self._errors(ConfigLoader.validate_config(minimal_config))
         assert not any("suppress" in e for e in errors)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("ev", [
+        "DAEMON_LIFECYCLE",
+        "DAEMON_START",
+        "DAEMON_STOP",
+        "DAEMON_RESTARTED",
+        "DAEMON_UPGRADED",
+        "DAEMON_RECOVERED",
+        "daemon_lifecycle",
+    ])
+    def test_suppress_accepts_lifecycle_events_and_alias(self, minimal_config, ev):
+        minimal_config.notifications.suppress = [ev]
+        errors = self._errors(ConfigLoader.validate_config(minimal_config))
+        assert not any("suppress" in e for e in errors)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("ev", [
+        "DAEMON_AFTER_CRASH",
+        "DAEMON_RESTARTED_AFTER_FATAL",
+    ])
+    def test_suppress_blocks_crash_and_fatal_lifecycle_events(self, minimal_config, ev):
+        minimal_config.notifications.suppress = [ev]
+        errors = self._errors(ConfigLoader.validate_config(minimal_config))
+        assert any("safety-critical" in e for e in errors), (
+            f"Expected {ev} to be rejected as safety-critical"
+        )
+
+    @pytest.mark.unit
+    def test_expand_suppressed_events_normalizes_expands_and_strips_safety_critical(self):
+        from eneru.config import DAEMON_LIFECYCLE_EVENTS, expand_suppressed_events
+
+        assert expand_suppressed_events(None) == frozenset()
+        assert expand_suppressed_events("DAEMON_LIFECYCLE") == frozenset()
+        assert expand_suppressed_events(["", "   "]) == frozenset()
+
+        expanded = expand_suppressed_events([
+            " daemon_lifecycle ",
+            "avr_boost_active",
+            "DAEMON_AFTER_CRASH",
+            "DAEMON_RESTARTED_AFTER_FATAL",
+            "OVER_VOLTAGE_DETECTED",
+            "SHUTDOWN_INITIATED",
+        ])
+        assert DAEMON_LIFECYCLE_EVENTS <= expanded
+        assert "AVR_BOOST_ACTIVE" in expanded
+        assert "DAEMON_AFTER_CRASH" not in expanded
+        assert "DAEMON_RESTARTED_AFTER_FATAL" not in expanded
+        assert "OVER_VOLTAGE_DETECTED" not in expanded
+        assert "SHUTDOWN_INITIATED" not in expanded
+
 
 class TestVoltageHysteresisValidation:
     """Issue #27 / B2: notifications.voltage_hysteresis_seconds validation."""

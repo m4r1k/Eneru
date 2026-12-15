@@ -323,7 +323,7 @@ Notifications use Apprise. Empty `urls` disables notification delivery.
 | `max_pending` | `10000` | Pending backlog cap |
 | `retention_days` | `7` | Retention for sent and cancelled notification rows |
 | `voltage_hysteresis_seconds` | `30` | Delay voltage warnings until they persist. Severe events bypass this |
-| `suppress` | `[]` | Mute specific non-critical event notifications while still logging them |
+| `suppress` | `[]` | Mute specific non-critical power/health or routine daemon lifecycle notifications (`DAEMON_START`, `DAEMON_STOP`, `DAEMON_RESTARTED`, `DAEMON_UPGRADED`, `DAEMON_RECOVERED`, or `DAEMON_LIFECYCLE`) while still logging them |
 
 See [Notifications](notifications.md) for URL examples, retry behavior, coalescing, and suppressible event names.
 

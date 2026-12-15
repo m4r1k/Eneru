@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from eneru.version import __version__
-from eneru.config import Config, resolve_energy_config
+from eneru.config import Config, expand_suppressed_events, resolve_energy_config
 from eneru.logger import UPSLogger
 from eneru.notifications import APPRISE_AVAILABLE, NotificationWorker
 from eneru.monitor import UPSGroupMonitor
@@ -30,13 +30,17 @@ from eneru.shutdown.remote import loopback_poweroff_sent, select_loopback_result
 from eneru.stats import StatsStore
 from eneru.status import redundancy_state_file_path, sanitize_name
 from eneru.lifecycle import (
+    EVENT_TYPE_DAEMON_RECOVERED,
     EVENT_TYPE_DAEMON_START,
+    EVENT_TYPE_DAEMON_STOP,
     REASON_SEQUENCE_COMPLETE,
     REASON_SIGNAL,
     classify_event_type,
     classify_startup,
     delete_shutdown_marker,
     delete_upgrade_marker,
+    evaluate_recovered_suppression,
+    format_recovered_breakthrough,
     poweroff_command_parts,
     read_shutdown_marker,
     read_upgrade_marker,
@@ -218,7 +222,22 @@ class MultiUPSCoordinator:
             upgrade_marker=upgrade_marker,
             last_seen_version=last_seen,
         )
-        self._coordinator_startup_event = (startup_event_type, body)
+        suppressed_events = expand_suppressed_events(
+            getattr(self.config.notifications, "suppress", None)
+        )
+        is_suppressed = startup_event_type in suppressed_events
+        if is_suppressed and startup_event_type == EVENT_TYPE_DAEMON_RECOVERED:
+            breakthrough, count = self._evaluate_recovered_suppression(stats_dir)
+            if breakthrough:
+                is_suppressed = False
+                body = format_recovered_breakthrough(body, count)
+                notify_type = "warning"
+                self._log(
+                    f"⚠️  DAEMON_RECOVERED suppression bypassed "
+                    f"({count} power-loss recoveries within 24h)"
+                )
+        will_notify = not is_suppressed
+        self._coordinator_startup_event = (startup_event_type, body, will_notify)
         # v5.2.1: sweep each per-UPS store for any pending lifecycle row
         # left over from the previous instance (the deferred 'Service
         # Stopped' from _handle_signal) and cancel it BEFORE the new
@@ -236,9 +255,13 @@ class MultiUPSCoordinator:
         self._cancel_prev_pending_lifecycle_rows(stats_dir)
 
         worker = self._notification_worker
-        if worker:
+        if worker and will_notify:
             worker.send(
                 body=body, notify_type=notify_type, category="lifecycle",
+            )
+        elif not will_notify:
+            self._log(
+                f"ℹ️  Lifecycle notification suppressed ({startup_event_type})."
             )
         # Always consume the markers so the next start doesn't replay
         # this classification. Safe whether or not the SEND happened —
@@ -394,6 +417,29 @@ class MultiUPSCoordinator:
             try:
                 conn.close()
             except Exception:
+                pass
+
+    def _evaluate_recovered_suppression(self, stats_dir: Path):
+        """Update the rolling 24h ``DAEMON_RECOVERED`` counter in the first
+        group's stats DB before any monitor opens its writer connection."""
+        if not self.config.ups_groups:
+            return (False, 1)
+        first = self.config.ups_groups[0]
+        db_path = stats_dir / f"{sanitize_name(first.ups.name)}.db"
+        store = StatsStore(db_path)
+        try:
+            store.open()
+            return evaluate_recovered_suppression(store)
+        except (sqlite3.Error, OSError) as e:
+            self._log(
+                f"⚠️  Could not update DAEMON_RECOVERED suppression ledger "
+                f"in {db_path.name}: {e}"
+            )
+            return (False, 1)
+        finally:
+            try:
+                store.close()
+            except (sqlite3.Error, OSError):
                 pass
 
     def _start_monitors(self):
@@ -1416,6 +1462,13 @@ class MultiUPSCoordinator:
         # next daemon's "📦  Upgraded" classification covers both ends.
         stats_dir = Path(self.config.statistics.db_directory)
         upgrade_in_progress = read_upgrade_marker(stats_dir) is not None
+        stop_suppressed = (
+            EVENT_TYPE_DAEMON_STOP
+            in expand_suppressed_events(
+                getattr(self.config.notifications, "suppress", None)
+            )
+        )
+        skip_stop_notification = upgrade_in_progress or stop_suppressed
 
         body = "🛑  **Eneru Service Stopped**\nMonitoring is now inactive."
         notify_type = "warning"
@@ -1437,11 +1490,15 @@ class MultiUPSCoordinator:
             worker.stop()
 
         notif_id = None
-        if worker and not upgrade_in_progress:
+        if worker and not skip_stop_notification:
             notif_id = worker.send(
                 body=body,
                 notify_type=notify_type,
                 category="lifecycle",
+            )
+        elif stop_suppressed and not upgrade_in_progress:
+            self._log(
+                f"ℹ️  Lifecycle notification suppressed ({EVENT_TYPE_DAEMON_STOP})."
             )
 
         # Schedule deferred delivery against the FIRST registered store
@@ -1449,7 +1506,7 @@ class MultiUPSCoordinator:
         # timer fires ~15 s after our exit; if a new coordinator's
         # `_cancel_prev_pending_lifecycle_rows` cancels the row first,
         # the timer is a no-op and the user sees a single Restarted.
-        if not upgrade_in_progress:
+        if not skip_stop_notification:
             if notif_id is not None and first_store is not None:
                 schedule_deferred_stop_or_eager_send(
                     notification_id=notif_id,

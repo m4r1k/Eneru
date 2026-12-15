@@ -5689,3 +5689,329 @@ class TestNominalPowerOverrideWarning:
         monitor = self._monitor(tmp_path, 1200)
         monitor._log_message = MagicMock(side_effect=RuntimeError("log down"))
         monitor._check_nominal_power_override({"ups.realpower.nominal": "1000"})
+
+
+class TestLifecycleNotificationSuppression:
+    """Issue #147: suppressing routine daemon lifecycle notifications via
+    ``notifications.suppress`` while keeping safety guarantees intact."""
+
+    def _real_store_monitor(self, tmp_path, suppress):
+        from eneru.stats import StatsStore
+
+        monitor = make_monitor(tmp_path)
+        monitor.config.notifications.suppress = list(suppress)
+        monitor.config.statistics.db_directory = str(tmp_path)
+        db_path = tmp_path / "default.db"
+        store = StatsStore(db_path)
+        store.open()
+        monitor._stats_db_path = db_path
+        monitor._stats_store = store
+        monitor._send_notification = MagicMock(return_value=1)
+        return monitor, store
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("suppress", [
+        ["DAEMON_START"],
+        ["DAEMON_LIFECYCLE"],
+        ["daemon_lifecycle"],
+    ])
+    def test_daemon_start_suppressed_still_logs_event_and_cancels_pending(
+        self, tmp_path, suppress,
+    ):
+        monitor, store = self._real_store_monitor(tmp_path, suppress)
+        try:
+            stale_id = store.enqueue_notification(
+                "🛑  **Eneru Service Stopped**", "warning", "lifecycle", ts=100,
+            )
+            monitor._emit_lifecycle_startup_notification()
+            monitor._start_stats()
+            monitor._stop_stats()
+
+            monitor._send_notification.assert_not_called()
+
+            # Re-open read-only to verify persisted state.
+            store.open()
+            assert store.get_meta("last_seen_version") is not None
+            row = store._conn.execute(
+                "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                (stale_id,),
+            ).fetchone()
+            assert row == ("cancelled", "superseded")
+
+            ev = store._conn.execute(
+                "SELECT event_type, notification_sent FROM events "
+                "WHERE event_type='DAEMON_START'"
+            ).fetchone()
+            assert ev == ("DAEMON_START", 0)
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_daemon_restarted_and_upgraded_suppressed_keep_bookkeeping(
+        self, tmp_path,
+    ):
+        from eneru.lifecycle import (
+            REASON_SIGNAL,
+            UPGRADE_MARKER_NAME,
+            read_shutdown_marker,
+            read_upgrade_marker,
+            write_shutdown_marker,
+        )
+        from eneru.version import __version__
+
+        # Case 1: DAEMON_RESTARTED suppressed
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_RESTARTED"])
+        try:
+            store.set_meta("last_seen_version", __version__)
+            write_shutdown_marker(tmp_path, version=__version__, reason=REASON_SIGNAL)
+            monitor._emit_lifecycle_startup_notification()
+            monitor._send_notification.assert_not_called()
+            assert monitor._daemon_start_notification_sent is False
+            assert read_shutdown_marker(tmp_path) is None
+            ev = store._conn.execute(
+                "SELECT event_type, notification_sent FROM events "
+                "WHERE event_type='DAEMON_RESTARTED'"
+            ).fetchone()
+            assert ev == ("DAEMON_RESTARTED", 0)
+        finally:
+            store.close()
+
+        # Case 2: DAEMON_UPGRADED suppressed
+        sub = tmp_path / "upg"
+        sub.mkdir()
+        monitor2, store2 = self._real_store_monitor(sub, ["DAEMON_UPGRADED"])
+        try:
+            (sub / UPGRADE_MARKER_NAME).write_text(
+                '{"old_version": "6.2.3", "new_version": "6.2.4"}'
+            )
+            monitor2._emit_lifecycle_startup_notification()
+            monitor2._send_notification.assert_not_called()
+            assert read_upgrade_marker(sub) is None
+            ev = store2._conn.execute(
+                "SELECT event_type, notification_sent FROM events "
+                "WHERE event_type='DAEMON_UPGRADED'"
+            ).fetchone()
+            assert ev == ("DAEMON_UPGRADED", 0)
+        finally:
+            store2.close()
+
+    @pytest.mark.unit
+    def test_daemon_stop_suppressed_skips_enqueue_and_deferred_scheduler(
+        self, tmp_path,
+    ):
+        from eneru.lifecycle import REASON_SIGNAL, read_shutdown_marker
+
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_LIFECYCLE"])
+        try:
+            worker = MagicMock()
+            monitor._notification_worker = worker
+            monitor._shutdown_flag_path.unlink(missing_ok=True)
+
+            with patch("eneru.monitor.schedule_deferred_stop_or_eager_send") as sched:
+                with pytest.raises(SystemExit) as exc:
+                    monitor._cleanup_and_exit(15, None)
+                assert exc.value.code == 0
+
+            monitor._send_notification.assert_not_called()
+            sched.assert_not_called()
+            worker._send_via_apprise_bounded.assert_not_called()
+            worker.flush.assert_called_once()
+            worker.stop.assert_called_once()
+
+            # Shutdown marker MUST still be written.
+            marker = read_shutdown_marker(tmp_path)
+            assert marker is not None and marker["reason"] == REASON_SIGNAL
+
+            # DAEMON_STOP event logged with notification_sent=0.
+            store.open()
+            ev = store._conn.execute(
+                "SELECT event_type, notification_sent FROM events "
+                "WHERE event_type='DAEMON_STOP'"
+            ).fetchone()
+            assert ev == ("DAEMON_STOP", 0)
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_daemon_recovered_suppressed_skips_coalescing_and_breaks_through_on_5th(
+        self, tmp_path,
+    ):
+        from eneru.lifecycle import REASON_SEQUENCE_COMPLETE, write_shutdown_marker
+        from eneru.version import __version__
+
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_LIFECYCLE"])
+        try:
+            store.set_meta("last_seen_version", __version__)
+            now = int(time.time())
+
+            # Recoveries 1..4 stay suppressed AND must NOT cancel pending shutdown rows.
+            # Space earlier outages >60s apart so Recovery #5's outage-bounded
+            # coalescer only folds outage #5 and leaves #1..#4 untouched too.
+            earlier_shutdown_ids = []
+            for idx in range(1, 5):
+                outage_ts = now - (5 - idx) * 600
+                shutdown_row_id = store.enqueue_notification(
+                    body=(
+                        "🚨  **EMERGENCY SHUTDOWN INITIATED!**\n"
+                        f"Reason: Battery critical #{idx}\n"
+                        "Executing shutdown tasks."
+                    ),
+                    notify_type="failure",
+                    category="shutdown",
+                    ts=outage_ts - 5,
+                )
+                earlier_shutdown_ids.append(shutdown_row_id)
+                write_shutdown_marker(
+                    tmp_path,
+                    version=__version__,
+                    reason=REASON_SEQUENCE_COMPLETE,
+                    shutdown_at=outage_ts,
+                )
+                monitor._emit_lifecycle_startup_notification()
+                monitor._send_notification.assert_not_called()
+
+                # Pending safety-critical shutdown row MUST stay pending (NOT coalesced).
+                row = store._conn.execute(
+                    "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                    (shutdown_row_id,),
+                ).fetchone()
+                assert row == ("pending", None), f"recovery #{idx} cancelled shutdown row!"
+
+            # Outage-closing POWER_RESTORED + muted DAEMON_RECOVERED rows must exist.
+            pr_count = store._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type='POWER_RESTORED'"
+            ).fetchone()[0]
+            rec_muted = store._conn.execute(
+                "SELECT COUNT(*) FROM events "
+                "WHERE event_type='DAEMON_RECOVERED' AND notification_sent=0"
+            ).fetchone()[0]
+            assert pr_count == 4
+            assert rec_muted == 4
+
+            # Recovery #5 inside 24h breaks through as a warning and coalesces this outage.
+            fifth_shutdown_id = store.enqueue_notification(
+                body=(
+                    "🚨  **EMERGENCY SHUTDOWN INITIATED!**\n"
+                    "Reason: Battery critical #5\n"
+                    "Executing shutdown tasks."
+                ),
+                notify_type="failure",
+                category="shutdown",
+                ts=now - 10,
+            )
+            write_shutdown_marker(
+                tmp_path,
+                version=__version__,
+                reason=REASON_SEQUENCE_COMPLETE,
+                shutdown_at=now - 5,
+            )
+            monitor._emit_lifecycle_startup_notification()
+            monitor._send_notification.assert_called_once()
+            sent_body, sent_type = monitor._send_notification.call_args.args
+            assert "5 power-loss recoveries within 24h" in sent_body
+            assert "Battery critical #5" in sent_body
+            assert sent_type == monitor.config.NOTIFY_WARNING
+
+            # The 5th outage's shutdown row was folded into the breakthrough alert,
+            # while earlier outages' pending rows remain untouched.
+            row5 = store._conn.execute(
+                "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                (fifth_shutdown_id,),
+            ).fetchone()
+            assert row5 == ("cancelled", "coalesced")
+            for prior_id in earlier_shutdown_ids:
+                prior_row = store._conn.execute(
+                    "SELECT status, cancel_reason FROM notifications WHERE id=?",
+                    (prior_id,),
+                ).fetchone()
+                assert prior_row == ("pending", None)
+
+            rec_sent = store._conn.execute(
+                "SELECT COUNT(*) FROM events "
+                "WHERE event_type='DAEMON_RECOVERED' AND notification_sent=1"
+            ).fetchone()[0]
+            assert rec_sent == 1
+
+            # Recovery #6 starts a fresh window (suppressed again).
+            monitor._send_notification.reset_mock()
+            write_shutdown_marker(
+                tmp_path,
+                version=__version__,
+                reason=REASON_SEQUENCE_COMPLETE,
+                shutdown_at=now - 5,
+            )
+            monitor._emit_lifecycle_startup_notification()
+            monitor._send_notification.assert_not_called()
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_crash_and_fatal_notifications_are_never_suppressed(self, tmp_path):
+        from eneru.lifecycle import REASON_FATAL, write_shutdown_marker
+        from eneru.version import __version__
+
+        # Even if someone bypasses validate_config and lists crash/fatal names directly.
+        suppress = [
+            "DAEMON_LIFECYCLE",
+            "DAEMON_AFTER_CRASH",
+            "DAEMON_RESTARTED_AFTER_FATAL",
+        ]
+        monitor, store = self._real_store_monitor(tmp_path, suppress)
+        try:
+            # 1) DAEMON_AFTER_CRASH (last_seen set, no shutdown marker)
+            store.set_meta("last_seen_version", __version__)
+            monitor._emit_lifecycle_startup_notification()
+            monitor._send_notification.assert_called_once()
+            assert "after crash" in monitor._send_notification.call_args.args[0]
+
+            # 2) DAEMON_RESTARTED_AFTER_FATAL (fatal marker)
+            monitor._send_notification.reset_mock()
+            write_shutdown_marker(tmp_path, version=__version__, reason=REASON_FATAL)
+            monitor._emit_lifecycle_startup_notification()
+            monitor._send_notification.assert_called_once()
+            assert "exited fatally" in monitor._send_notification.call_args.args[0]
+
+            # 3) Live FATAL ERROR exception in run()
+            monitor._send_notification.reset_mock()
+            with patch.object(monitor, "_initialize", side_effect=RuntimeError("boom")):
+                with pytest.raises(RuntimeError, match="boom"):
+                    monitor.run()
+            monitor._send_notification.assert_called_once()
+            assert "FATAL ERROR" in monitor._send_notification.call_args.args[0]
+        finally:
+            store.close()
+
+    @pytest.mark.unit
+    def test_log_power_event_normalizes_lowercase_suppress_entries(self, tmp_path):
+        monitor = make_monitor(tmp_path)
+        monitor.config.notifications.suppress = ["avr_boost_active"]
+        monitor._send_notification = MagicMock()
+        monitor._stats_store = MagicMock()
+        monitor._log_power_event("AVR_BOOST_ACTIVE", "Voltage boost")
+        monitor._send_notification.assert_not_called()
+        monitor._stats_store.log_event.assert_called_once_with(
+            "AVR_BOOST_ACTIVE", "Voltage boost", notification_sent=False,
+        )
+
+    @pytest.mark.unit
+    def test_coordinator_mode_propagates_suppressed_startup_event_flag(self, tmp_path):
+        monitor, store = self._real_store_monitor(tmp_path, ["DAEMON_LIFECYCLE"])
+        try:
+            monitor._coordinator_mode = True
+            monitor._coordinator_startup_event = (
+                "DAEMON_RESTARTED", "restarted body", False,
+            )
+            monitor._emit_lifecycle_startup_notification()
+            ev = store._conn.execute(
+                "SELECT event_type, notification_sent FROM events "
+                "WHERE event_type='DAEMON_RESTARTED'"
+            ).fetchone()
+            assert ev == ("DAEMON_RESTARTED", 0)
+            assert monitor._daemon_start_notification_sent is False
+
+            # Also verify DAEMON_START 3-tuple path in coordinator mode.
+            monitor._coordinator_startup_event = ("DAEMON_START", "started", False)
+            monitor._emit_lifecycle_startup_notification()
+            assert monitor._daemon_start_notification_sent is False
+        finally:
+            store.close()

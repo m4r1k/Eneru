@@ -4033,3 +4033,163 @@ class TestCoordinatorHandleSighup:
                           side_effect=RuntimeError("bad yaml")):
             coord._handle_sighup(signal.SIGHUP, None)  # must not raise
         assert any("reload error" in m.lower() for m in logs), logs
+
+
+class TestCoordinatorLifecycleSuppression:
+    """Issue #147: multi-UPS coordinator honors notifications.suppress for
+    routine daemon lifecycle events and enforces the 5-in-24h DAEMON_RECOVERED
+    breakthrough cap."""
+
+    def _make_coord(self, tmp_path, suppress):
+        cfg = _coord_config(tmp_path)
+        cfg.notifications.enabled = True
+        cfg.notifications.urls = ["json://localhost/test"]
+        cfg.notifications.suppress = list(suppress)
+        cfg.statistics.db_directory = str(tmp_path)
+        return MultiUPSCoordinator(cfg)
+
+    @pytest.mark.unit
+    def test_initialize_suppresses_daemon_start_and_consumes_markers(self, tmp_path):
+        from eneru.lifecycle import (
+            REASON_SIGNAL,
+            read_shutdown_marker,
+            write_shutdown_marker,
+        )
+        from eneru.version import __version__
+
+        write_shutdown_marker(tmp_path, version=__version__, reason=REASON_SIGNAL)
+        coord = self._make_coord(tmp_path, ["DAEMON_LIFECYCLE"])
+
+        fake_worker = MagicMock()
+        fake_worker.start.return_value = True
+        fake_worker.get_service_count.return_value = 1
+
+        with patch("eneru.multi_ups.APPRISE_AVAILABLE", True), \
+             patch("eneru.multi_ups.NotificationWorker", return_value=fake_worker), \
+             patch("eneru.multi_ups.signal.signal"):
+            coord._initialize()
+
+        fake_worker.send.assert_not_called()
+        assert read_shutdown_marker(tmp_path) is None
+        assert coord._coordinator_startup_event[0] == "DAEMON_RESTARTED"
+        assert coord._coordinator_startup_event[2] is False
+
+    @pytest.mark.unit
+    def test_initialize_recovered_breaks_through_on_fifth_in_24h(self, tmp_path):
+        from eneru.lifecycle import REASON_SEQUENCE_COMPLETE, write_shutdown_marker
+        from eneru.stats import StatsStore
+        from eneru.status import sanitize_name
+        from eneru.version import __version__
+
+        coord_cfg = _coord_config(tmp_path)
+        first_db = tmp_path / f"{sanitize_name(coord_cfg.ups_groups[0].ups.name)}.db"
+        store = StatsStore(first_db)
+        store.open()
+        store.set_meta("last_seen_version", __version__)
+        store.close()
+
+        for idx in range(1, 6):
+            write_shutdown_marker(
+                tmp_path,
+                version=__version__,
+                reason=REASON_SEQUENCE_COMPLETE,
+                shutdown_at=int(time.time()) - 5,
+            )
+            coord = self._make_coord(tmp_path, ["DAEMON_RECOVERED"])
+            fake_worker = MagicMock()
+            fake_worker.start.return_value = True
+            fake_worker.get_service_count.return_value = 1
+            with patch("eneru.multi_ups.APPRISE_AVAILABLE", True), \
+                 patch("eneru.multi_ups.NotificationWorker", return_value=fake_worker), \
+                 patch("eneru.multi_ups.signal.signal"):
+                coord._initialize()
+
+            if idx < 5:
+                fake_worker.send.assert_not_called()
+                assert coord._coordinator_startup_event[2] is False
+            else:
+                fake_worker.send.assert_called_once()
+                kwargs = fake_worker.send.call_args.kwargs
+                assert kwargs["notify_type"] == "warning"
+                assert "5 power-loss recoveries within 24h" in kwargs["body"]
+                assert coord._coordinator_startup_event[2] is True
+
+    @pytest.mark.unit
+    def test_evaluate_recovered_suppression_handles_empty_groups_and_db_error(
+        self, tmp_path,
+    ):
+        import sqlite3
+
+        coord = self._make_coord(tmp_path, ["DAEMON_RECOVERED"])
+        coord._log = MagicMock()
+        coord.config.ups_groups = []
+        assert coord._evaluate_recovered_suppression(tmp_path) == (False, 1)
+
+        coord2 = self._make_coord(tmp_path, ["DAEMON_RECOVERED"])
+        coord2._log = MagicMock()
+        bad_store = MagicMock()
+        bad_store.open.side_effect = sqlite3.OperationalError("disk full")
+        bad_store.close.side_effect = sqlite3.OperationalError("close err")
+        with patch("eneru.multi_ups.StatsStore", return_value=bad_store):
+            assert coord2._evaluate_recovered_suppression(tmp_path) == (False, 1)
+        coord2._log.assert_called_once()
+
+    @pytest.mark.unit
+    def test_handle_signal_suppresses_stop_and_keeps_marker(self, tmp_path):
+        from eneru.lifecycle import REASON_SIGNAL, read_shutdown_marker
+
+        coord = self._make_coord(tmp_path, ["DAEMON_LIFECYCLE"])
+        coord._log = MagicMock()
+        worker = MagicMock()
+        worker._stores_lock = threading.Lock()
+        worker._stores = []
+        coord._notification_worker = worker
+
+        with patch("eneru.multi_ups.schedule_deferred_stop_or_eager_send") as sched:
+            with pytest.raises(SystemExit) as exc:
+                coord._handle_signal(signal.SIGTERM, None)
+            assert exc.value.code == 0
+
+        worker.flush.assert_called_once()
+        worker.stop.assert_called_once()
+        worker.send.assert_not_called()
+        worker._send_via_apprise_bounded.assert_not_called()
+        sched.assert_not_called()
+
+        marker = read_shutdown_marker(tmp_path)
+        assert marker is not None and marker["reason"] == REASON_SIGNAL
+
+    @pytest.mark.unit
+    def test_monitor_crash_and_after_crash_are_never_suppressed(self, tmp_path):
+        from eneru.stats import StatsStore
+        from eneru.status import sanitize_name
+        from eneru.version import __version__
+
+        # 1) DAEMON_AFTER_CRASH on coordinator startup still notifies
+        coord = self._make_coord(tmp_path, ["DAEMON_LIFECYCLE", "DAEMON_AFTER_CRASH"])
+        first_db = tmp_path / f"{sanitize_name(coord.config.ups_groups[0].ups.name)}.db"
+        store = StatsStore(first_db)
+        store.open()
+        store.set_meta("last_seen_version", __version__)
+        store.close()
+
+        fake_worker = MagicMock()
+        fake_worker.start.return_value = True
+        fake_worker.get_service_count.return_value = 1
+        with patch("eneru.multi_ups.APPRISE_AVAILABLE", True), \
+             patch("eneru.multi_ups.NotificationWorker", return_value=fake_worker), \
+             patch("eneru.multi_ups.signal.signal"):
+            coord._initialize()
+        fake_worker.send.assert_called_once()
+        assert "after crash" in fake_worker.send.call_args.kwargs["body"]
+
+        # 2) Live Monitor Crashed thread alert still notifies
+        fake_worker.send.reset_mock()
+        coord._log = MagicMock()
+        coord._notification_worker = fake_worker
+        crashing_monitor = MagicMock()
+        crashing_monitor.run.side_effect = RuntimeError("thread boom")
+        crashing_monitor._stats_store = None
+        coord._run_monitor(crashing_monitor, coord.config.ups_groups[0])
+        fake_worker.send.assert_called_once()
+        assert "Monitor Crashed" in fake_worker.send.call_args.args[0]

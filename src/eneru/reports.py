@@ -3,9 +3,9 @@
 Assembles a daily/weekly/monthly digest -- power events, battery health,
 energy, and uptime -- and delivers it as an INFO notification tagged
 ``category="report"``. ``category`` is the notification queue's coalescing
-concept, NOT the ``notifications.suppress`` mechanism (which validates power
-*event* names); reports are gated solely by ``reports.enabled`` + the
-per-period toggles.
+concept, NOT the ``notifications.suppress`` mechanism (which validates power,
+health, and routine lifecycle *event* names); reports are gated solely by
+``reports.enabled`` + the per-period toggles.
 
 ``build_report`` is pure (takes pre-fetched sources) so it is fully
 unit-testable; ``gather_report_sources`` does the StatsStore reads and

@@ -329,6 +329,16 @@ EVENT_TYPE_DAEMON_RESTARTED = "DAEMON_RESTARTED"
 EVENT_TYPE_DAEMON_RESTARTED_AFTER_FATAL = "DAEMON_RESTARTED_AFTER_FATAL"
 EVENT_TYPE_DAEMON_AFTER_CRASH = "DAEMON_AFTER_CRASH"
 EVENT_TYPE_DAEMON_START = "DAEMON_START"
+EVENT_TYPE_DAEMON_STOP = "DAEMON_STOP"
+
+# Rolling-window safeguard for suppressed DAEMON_RECOVERED notifications.
+# ELI5: muting an occasional power-loss recovery is fine, like silencing a
+# single chirp after a brief blip. Five power-loss recoveries inside 24 hours
+# means something is flapping or failing — break through suppression and warn
+# the operator, then reset the ledger for the next window.
+RECOVERED_SUPPRESS_META_KEY = "recovered_suppressed_timestamps"
+RECOVERED_SUPPRESS_LIMIT = 5
+RECOVERED_SUPPRESS_WINDOW_SECS = 86400  # 24 hours
 
 
 def classify_event_type(*, current_version: str,
@@ -467,4 +477,76 @@ def coalesce_recovered_with_prev_shutdown(
     for row in summary_rows:
         store.cancel_notification(row[0], "coalesced")
     return body
+
+
+def evaluate_recovered_suppression(
+    store,
+    *,
+    now_ts: Optional[int] = None,
+    limit: int = RECOVERED_SUPPRESS_LIMIT,
+    window_secs: int = RECOVERED_SUPPRESS_WINDOW_SECS,
+) -> Tuple[bool, int]:
+    """Record a suppressed ``DAEMON_RECOVERED`` in a rolling 24h window.
+
+    Returns ``(breakthrough, count)``:
+    - ``breakthrough=False`` for recoveries 1..``limit - 1`` within
+      ``window_secs`` (keep suppressing, updated ledger persisted to
+      ``meta.recovered_suppressed_timestamps``).
+    - ``breakthrough=True`` when the ``limit``-th recovery lands within
+      ``window_secs`` (bypass suppression, reset ledger to ``[]`` so the
+      next breakthrough requires another ``limit`` recoveries).
+
+    Degrades gracefully when ``store`` is ``None`` or disconnected:
+    returns ``(False, 1)``.
+    """
+    now = int(now_ts if now_ts is not None else time.time())
+    if store is None or getattr(store, "_conn", None) is None:
+        return (False, 1)
+
+    cutoff = now - int(window_secs)
+    try:
+        raw = store.get_meta(RECOVERED_SUPPRESS_META_KEY)
+    except Exception:
+        return (False, 1)
+
+    timestamps: List[int] = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, bool):
+                    continue
+                try:
+                    ts = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if cutoff <= ts <= now + int(window_secs):
+                    timestamps.append(ts)
+
+    timestamps.append(now)
+    count = len(timestamps)
+    breakthrough = count >= int(limit)
+    next_payload = "[]" if breakthrough else json.dumps(timestamps)
+    try:
+        store.set_meta(RECOVERED_SUPPRESS_META_KEY, next_payload)
+    except Exception:
+        pass
+    return (breakthrough, count)
+
+
+def format_recovered_breakthrough(
+    body: str,
+    count: int,
+    window_secs: int = RECOVERED_SUPPRESS_WINDOW_SECS,
+) -> str:
+    """Append the rolling-window breakthrough warning to a Recovered body."""
+    hours = max(1, int(window_secs) // 3600)
+    return (
+        f"{body}\n"
+        f"⚠️  Suppression bypassed: {count} power-loss recoveries "
+        f"within {hours}h."
+    )
 
